@@ -129,6 +129,8 @@ module FlareWindow
   }.freeze
   FLARE_COMBO_TIME_WINDOW = 1.5
   COMBO_IGNORE_TOKENS = ['DoT', 'FAura1706', 'Defensive', 'Sward319', 'WThorns640', 'VolnArmor', 'Untrammel209', 'TwistedArmor_Augmentation', 'TrollHeart', 'TBlood1125'].freeze
+  MULTI_HIT_FLARE = /DoT|GEF|Firewheel|Greater_Rhimar|HolyFire|ELink1117_Propagation/
+  DAMAGE_BOUNDARY = /AS: .* vs DS: .* with AvD|Roundtime|CS: .* vs TD: .* \+ CvA|is unaffected|with little effect|no effect|thorny barrier surrounding .* blocks|blinks and looks around in confusion for a moment|manages to dodge the licking flames|unharmed by the|scoffs at the/i
   MIN_COMBO_CAPTURE = 3
   MAX_ATTACK_LINES = 240
   PRE_ATTACK_CONTEXT_SECONDS = 1.0
@@ -177,14 +179,17 @@ module FlareWindow
             JSON.parse(File.read(path))
           elsif File.exist?(legacy_yaml_data_path)
             YAML.safe_load(File.read(legacy_yaml_data_path), permitted_classes: [Symbol])
+          else
+            return initial_persisted_data
           end
-    return initial_persisted_data unless raw.is_a?(Hash)
+    raise TypeError, 'expected a saved stats object' unless raw.is_a?(Hash)
 
     merged = initial_persisted_data.merge(raw)
     merged['combo_history'] = Array(merged['combo_history']).last(MAX_STORED_COMBOS)
     merged
-  rescue StandardError
-    initial_persisted_data
+  rescue StandardError => e
+    echo "flarewindow: cannot load saved history (#{e.class}); tracking stopped."
+    exit
   end
 
   def save_persisted_data(path, state)
@@ -207,9 +212,11 @@ module FlareWindow
     temp_path = "#{path}.tmp"
     File.open(temp_path, 'w') { |f| f.write(JSON.generate(payload)) }
     File.rename(temp_path, path)
+    true
   rescue StandardError => e
     File.delete(temp_path) rescue nil if defined?(temp_path) && File.exist?(temp_path.to_s)
     echo "flarewindow: save failed (#{e.class}: #{e.message})"
+    false
   end
 
   def buffer_attack_line(lines, text)
@@ -219,12 +226,9 @@ module FlareWindow
     lines.shift while lines.size > MAX_ATTACK_LINES
   end
 
-  def save_if_needed(path, state, last_save_at, event_counter, force: false)
-    should_save = force || event_counter >= SAVE_EVENT_THRESHOLD || (Time.now - last_save_at) >= SAVE_INTERVAL_SECONDS
-    return [last_save_at, event_counter] unless should_save
-
-    save_persisted_data(path, state)
-    [Time.now, 0]
+  def save_due?(now, last_save_at, event_counter)
+    event_counter.positive? && (!@retry_save_at || now >= @retry_save_at) &&
+      (event_counter >= SAVE_EVENT_THRESHOLD || now - last_save_at >= SAVE_INTERVAL_SECONDS)
   end
 
   def import_flaretracker_data(existing_data)
@@ -802,7 +806,8 @@ module FlareWindow
   compiled_dmg_patterns = DMGFLARE_PATTERNS.transform_values { |p| Regexp.new(p) }
   compiled_nodmg_patterns = NODMGFLARE_PATTERNS.transform_values { |p| Regexp.new(p) }
   compiled_attack_patterns = ATTACK_PATTERNS.transform_values { |p| Regexp.new(p) }
-  combined_patterns = compiled_nodmg_patterns.merge(compiled_dmg_patterns).merge(compiled_attack_patterns)
+  flare_patterns = compiled_nodmg_patterns.merge(compiled_dmg_patterns).reject { |key, _| compiled_attack_patterns.key?(key) }.to_a
+  attack_patterns = compiled_attack_patterns.values
 
   persist_path = persisted_data_path
   startup = parse_startup_options
@@ -812,7 +817,7 @@ module FlareWindow
 
   case action
   when 'reset'
-    save_persisted_data(persist_path, {
+    exit unless save_persisted_data(persist_path, {
       damage_data: Hash.new { |h, k| h[k] = [] },
       total_attacks: 0, highest_as: 0, highest_cs: 0,
       total_combos: 0, combo_count_sum: 0, total_combo_damage: 0,
@@ -830,7 +835,7 @@ module FlareWindow
     imported, msg = import_flaretracker_data(existing)
     echo msg
     if imported
-      save_persisted_data(persist_path, {
+      exit unless save_persisted_data(persist_path, {
         damage_data: Hash(imported['damage_data']),
         total_attacks: imported['total_attacks'].to_i,
         highest_as: imported['highest_as'].to_i,
@@ -983,12 +988,15 @@ module FlareWindow
       return
     end
 
+    previous_streak = current_flare_streak
     if current_attack_flare_count > 0
       current_flare_streak += 1
       highest_flare_streak = [highest_flare_streak, current_flare_streak].max
     else
       current_flare_streak = 0
     end
+
+    event_counter += 1 if previous_streak != current_flare_streak
 
     if current_attack_flare_count >= MIN_COMBO_CAPTURE
       combo_signature = current_attack_flare_names.uniq.sort.join(' + ')
@@ -1080,10 +1088,9 @@ module FlareWindow
   render_window(damage_data, total_attacks, highest_as, highest_cs, total_combos, combo_count_sum, current_flare_streak, highest_flare_streak, last_seen, highest_flare_combo, display_mode, top_n, last_combo_notice, combo_history, highest_combo_event)
 
   begin
-    pending_line = nil
+    pending_damage = nil
     while true
-      line = pending_line || get
-      pending_line = nil
+      line = get
       stripped = line.to_s.strip
       now = Time.now
 
@@ -1100,7 +1107,11 @@ module FlareWindow
         highest_flare_combo = 0
         highest_combo_event = {}
         last_combo_notice = nil
-        last_save_at, event_counter = save_if_needed(persist_path, build_state.call, last_save_at, event_counter, force: true)
+        event_counter += 1
+        if save_persisted_data(persist_path, build_state.call)
+          last_save_at = now
+          event_counter = 0
+        end
         echo 'flarewindow: highest combo record reset.'
         dirty = true
         next
@@ -1186,6 +1197,7 @@ module FlareWindow
           current_attack_parsed = []
           current_attack_flare_names = []
           flare_events = []
+          pending_damage = nil
           pre_attack_context = []
         end
       end
@@ -1203,7 +1215,8 @@ module FlareWindow
           dirty = true
         end
 
-        if compiled_attack_patterns.any? { |_k, pattern| line =~ pattern }
+        attack_match = attack_patterns.any? { |pattern| pattern.match?(line) }
+        if attack_match
           total_attacks += 1
           unless attack_open
             attack_open = true
@@ -1220,11 +1233,31 @@ module FlareWindow
           dirty = true
         end
 
-        combined_patterns.each do |flare_type, pattern|
-          next unless line =~ pattern
+        matched = flare_patterns.find { |_, pattern| pattern.match?(line) }
+        if pending_damage
+          if attack_match || matched || DAMAGE_BOUNDARY.match?(line)
+            pending_damage = nil
+          else
+            amount = line[/(\d+) points? of damage!/, 1]
+            if !amount && !pending_damage[:multi]
+              mana = /You feel (\d+) mana surge into you|You gain (\d+) mana/i.match(line)
+              amount = mana[1] || mana[2] if mana
+            end
+            if amount
+              event = pending_damage[:event]
+              type = event[:type]
+              event[:damage] = event[:damage].to_i + amount.to_i
+              event[:parsed] = "#{type}: damage #{event[:damage]}"
+              damage_data[type][-1] = event[:damage]
+              event_counter += 1
+            end
+            pending_damage[:remaining] -= 1
+            pending_damage = nil if pending_damage[:remaining].zero? || (amount && !pending_damage[:multi])
+          end
+        end
 
-          # Match flaretracker_2 behavior: ignore attack patterns in flare parsing pass.
-          next if compiled_attack_patterns.key?(flare_type)
+        if matched
+          flare_type = matched.first
 
           # If a flare is detected before an explicit attack-pattern match, still open
           # the capture context so high-count combos resolve the same as flaretracker_2.
@@ -1238,115 +1271,21 @@ module FlareWindow
             pre_attack_context = []
           end
 
-          flare_events << {
-            type: flare_type,
-            time: Time.now,
-            ignored: combo_ignored_flare?(flare_type),
-            muckled: (respond_to?(:muckled?) ? !!muckled? : false)
-          }
-
-          damage_data[flare_type] ||= []
-
-          is_damaging_pattern = compiled_dmg_patterns.key?(flare_type)
-          is_nodmg_pattern = compiled_nodmg_patterns.key?(flare_type)
-          damage_lines = []
-
-          # Same non-damage gating flaretracker_2 uses for Symbol of Dreams noise.
-          if is_nodmg_pattern && !Effects::Buffs.active?('Symbol of Dreams')
-            damage_data[flare_type] << nil
-            flare_events.last[:damage] = 0
-            flare_events.last[:flare_name] = flare_type.to_s.gsub('_', ' ')
-            flare_events.last[:parsed] = "#{flare_type}: no damage captured"
-            event_counter += 1
-            dirty = true
-            break
+          gated = compiled_nodmg_patterns.key?(flare_type) && !Effects::Buffs.active?('Symbol of Dreams')
+          amount = line[/(\d+) points? of damage!/, 1]
+          additional = amount ? nil : line[/suffers an additional (\d+) damage!/, 1]
+          flare_type = :SanguineSacrifice if additional && !gated
+          damage = gated ? nil : (amount || additional)&.to_i
+          event = record_flare_event!(flare_type, damage, damage_data, last_seen)
+          event.merge!(type: flare_type, time: now, ignored: combo_ignored_flare?(flare_type),
+                       muckled: (respond_to?(:muckled?) ? !!muckled? : false))
+          flare_events << event
+          if compiled_dmg_patterns.key?(flare_type) && !gated && !additional
+            multi = MULTI_HIT_FLARE.match?(flare_type.to_s)
+            pending_damage = { event: event, multi: multi, remaining: multi ? 5 : 3 }
           end
-
-          if (match = line.match(/(\d+) points? of damage!/))
-            damage_lines << match[1].to_i
-          elsif (match = line.match(/suffers an additional (\d+) damage!/))
-            damage_lines << match[1].to_i
-            flare_type = :SanguineSacrifice
-            damage_data[flare_type] ||= []
-            damage_data[flare_type] << match[1].to_i
-            flare_events.last[:type] = flare_type
-            flare_events.last[:damage] = match[1].to_i
-            flare_events.last[:flare_name] = flare_type.to_s.gsub('_', ' ')
-            flare_events.last[:parsed] = "#{flare_type}: damage #{match[1].to_i}"
-            last_seen[flare_type] = Time.now
-            event_counter += 1
-            dirty = true
-            next
-          end
-
-          if is_damaging_pattern && (
-            flare_type.to_s.include?('DoT') ||
-            flare_type.to_s.include?('GEF') ||
-            flare_type.to_s.include?('Firewheel') ||
-            flare_type.to_s.include?('Greater_Rhimar') ||
-            flare_type.to_s.include?('HolyFire') ||
-            flare_type.to_s.include?('ELink1117_Propagation')
-          )
-            5.times do
-              damage_line = get
-              damage_line_stripped = damage_line.to_s.strip
-              buffer_attack_line(current_attack_lines, damage_line_stripped) if claim_active && attack_open
-
-              is_new_pattern = combined_patterns.any? { |_k, pat| damage_line =~ pat }
-              if is_new_pattern
-                pending_line = damage_line
-                break
-              end
-
-              if (match = damage_line.match(/(\d+) points? of damage!/))
-                damage_lines << match[1].to_i
-              elsif damage_line =~ /AS\: .* vs DS\: .* with AvD|Roundtime|CS\: .* vs TD\: .* \+ CvA|is unaffected|with little effect|no effect|thorny barrier surrounding .* blocks|blinks and looks around in confusion for a moment|manages to dodge the licking flames|unharmed by the|scoffs at the/i
-                break
-              end
-            end
-          elsif is_damaging_pattern
-            3.times do
-              damage_line = get
-              damage_line_stripped = damage_line.to_s.strip
-              buffer_attack_line(current_attack_lines, damage_line_stripped) if claim_active && attack_open
-
-              is_new_pattern = combined_patterns.any? { |_k, pat| damage_line =~ pat }
-              if is_new_pattern
-                pending_line = damage_line
-                break
-              end
-
-              if (match = damage_line.match(/(\d+) points? of damage!/))
-                damage_lines << match[1].to_i
-                break
-              elsif damage_line =~ /AS\: .* vs DS\: .* with AvD|Roundtime|CS\: .* vs TD\: .* \+ CvA|is unaffected|with little effect|no effect|thorny barrier surrounding .* blocks|blinks and looks around in confusion for a moment|manages to dodge the licking flames|unharmed by the|scoffs at the/i
-                break
-              elsif (mana_match = damage_line.match(/You feel (\d+) mana surge into you|You gain (\d+) mana/i))
-                mana_val = mana_match[1] || mana_match[2]
-                damage_lines << mana_val.to_i if mana_val
-                break
-              end
-            end
-          end
-
-          if damage_lines.any?
-            total_flare_damage = damage_lines.sum
-            damage_data[flare_type] << total_flare_damage
-            flare_events.last[:damage] = total_flare_damage
-            flare_events.last[:flare_name] = flare_type.to_s.gsub('_', ' ')
-            flare_events.last[:parsed] = "#{flare_type}: damage #{total_flare_damage}"
-            last_seen[flare_type] = Time.now
-          else
-            damage_data[flare_type] << nil
-            flare_events.last[:damage] = 0
-            flare_events.last[:flare_name] = flare_type.to_s.gsub('_', ' ')
-            flare_events.last[:parsed] = "#{flare_type}: no damage captured"
-            last_seen[flare_type] = Time.now
-          end
-
           event_counter += 1
           dirty = true
-          break
         end
 
         if line =~ /Roundtime/i
@@ -1368,14 +1307,22 @@ module FlareWindow
         last_render = now
       end
 
-      last_save_at, event_counter = save_if_needed(persist_path, build_state.call, last_save_at, event_counter)
+      if save_due?(now, last_save_at, event_counter)
+        if save_persisted_data(persist_path, build_state.call)
+          event_counter = 0
+          last_save_at = now
+          @retry_save_at = nil
+        else
+          @retry_save_at = now + SAVE_INTERVAL_SECONDS
+        end
+      end
     end
   rescue Interrupt
     # user stop
   rescue StandardError => e
     echo "flarewindow error: #{e.class} - #{e.message}"
   ensure
-    save_if_needed(persist_path, build_state.call, last_save_at, event_counter, force: true)
+    save_persisted_data(persist_path, build_state.call) if event_counter.positive?
 
     render_window(damage_data, total_attacks, highest_as, highest_cs, total_combos, combo_count_sum, current_flare_streak, highest_flare_streak, last_seen, highest_flare_combo, display_mode, top_n, last_combo_notice, combo_history, highest_combo_event)
     close_window

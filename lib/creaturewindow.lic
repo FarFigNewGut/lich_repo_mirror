@@ -165,9 +165,25 @@
 no_kill_all
 
 require 'yaml'
+require 'tempfile'
 
 module CreatureWindow
   extend self
+  SETTINGS_LOCK = Mutex.new
+  REDRAW_LOCK = Mutex.new
+
+  def self.request_redraw
+    REDRAW_LOCK.synchronize { @redraw_pending = true }
+  end
+
+  def self.take_redraw_request
+    REDRAW_LOCK.synchronize do
+      pending = @redraw_pending
+      @redraw_pending = false
+      pending
+    end
+  end
+
   include Lich::Common if defined?(Lich::Common)
   BOUNTY_TURNIN_NPC_REGEX = /brother Barnstel|scarred Agarnil kris|healer|herbalist|merchant Kelph|famed baker Leaftoe|Akrash|old Mistress Lomara|dwarven clerk|dwarven guard|gem dealer|jeweler|Zirconia|town guard|Gate guard|Guard Corporal Rex|Guard Private Witlass|Corporal Sleetwood|sergeant|city guardsman|Guardsman|purser|Belle|furrier|Guild Taskmaster|sentry luthrek|fur trader Delosa|bramblefist|Halfwhistle|tavernkeeper|tavern|brindlestoat|Libram Greenleaf|Sparkfinger|Maraene|Bumbleberry|alchemist/i
   GEM_TURNIN_NPC_REGEX = /gem dealer|jeweler|brindlestoat|zirconia/i
@@ -419,7 +435,7 @@ CW_DEFAULT_WINDOW_SETTINGS = {
 
 def CreatureWindow.sanitize_window_settings(settings)
   sanitized = CreatureWindow.deep_merge_hash(CW_DEFAULT_WINDOW_SETTINGS, settings.is_a?(Hash) ? settings : {})
-  cw = sanitized["creaturewindow"] ||= {}
+  cw = sanitized["creaturewindow"] = sanitized.fetch("creaturewindow").dup
   defaults = CW_DEFAULT_WINDOW_SETTINGS["creaturewindow"]
 
   %w[
@@ -507,8 +523,6 @@ def CreatureWindow.sanitize_window_settings(settings)
   cw["palette"] = defaults["palette"] unless palette_names.include?(cw["palette"])
 
   sanitized
-rescue StandardError
-  CreatureWindow.deep_merge_hash(CW_DEFAULT_WINDOW_SETTINGS, {})
 end
 
 def CreatureWindow.window_settings_path(name: Char.name)
@@ -519,39 +533,49 @@ def CreatureWindow.window_settings_path(name: Char.name)
   File.join(base_dir, "lichwindows.yaml")
 end
 
-def CreatureWindow.load_window_settings(name: Char.name)
-  filename = CreatureWindow.window_settings_path(name: name)
-  settings_hash = nil
+def CreatureWindow.read_window_settings(filename)
+  parsed = YAML.safe_load(File.read(filename), aliases: false)
+  raise TypeError, "expected a settings mapping" unless parsed.is_a?(Hash)
+  raise TypeError, "invalid creaturewindow section" if parsed.key?("creaturewindow") && !parsed["creaturewindow"].is_a?(Hash)
 
-  if File.exist?(filename) && name == Char.name
-    begin
-      raw = File.read(filename)
-      parsed = YAML.safe_load(raw, permitted_classes: [Hash, Array, String, Integer, Float, TrueClass, FalseClass, NilClass], aliases: false)
-      settings_hash = CreatureWindow.sanitize_window_settings(parsed)
-      File.write(filename, settings_hash.to_yaml) if parsed != settings_hash
-    rescue => e
-      echo "Window settings: Corrupt settings file detected (#{e.message}). Rebuilding defaults..."
-      settings_hash = CreatureWindow.sanitize_window_settings({})
-      File.write(filename, settings_hash.to_yaml)
-    end
-  elsif !File.exist?(filename) && name != Char.name
-    echo "Window settings: Attempt to load a profile (#{name}) that does not exist."
-    settings_hash = nil
-  elsif !File.exist?(filename) && name == Char.name
-    echo "Window settings: No current settings found. Loading defaults..."
-    settings_hash = CreatureWindow.sanitize_window_settings({})
-    File.write(filename, settings_hash.to_yaml)
-  else
-    echo "Window settings: Unknown error loading profile (#{name})"
-    settings_hash = nil
+  parsed
+rescue Errno::ENOENT
+  nil
+end
+
+def CreatureWindow.write_window_settings(filename, settings)
+  Tempfile.create(["lichwindows-", ".tmp"], File.dirname(filename)) do |file|
+    file.write(settings.to_yaml)
+    file.close
+    File.rename(file.path, filename)
   end
+end
 
-  settings_hash
+def CreatureWindow.load_window_settings(name: Char.name)
+  return unless name == Char.name
+
+  filename = CreatureWindow.window_settings_path(name: name)
+  CreatureWindow::SETTINGS_LOCK.synchronize do
+    parsed = read_window_settings(filename)
+    settings = sanitize_window_settings(parsed || {})
+    write_window_settings(filename, settings) unless parsed
+    settings
+  end
+rescue StandardError => e
+  echo "Window settings: #{e.message}. Using defaults in memory."
+  sanitize_window_settings({})
 end
 
 def CreatureWindow.save_window_settings(settings, name: Char.name)
   filename = CreatureWindow.window_settings_path(name: name)
-  File.write(filename, CreatureWindow.sanitize_window_settings(settings).to_yaml)
+  CreatureWindow::SETTINGS_LOCK.synchronize do
+    latest = read_window_settings(filename) || {}
+    sanitize_window_settings(latest)
+    latest["creaturewindow"] = sanitize_window_settings(settings).fetch("creaturewindow")
+    write_window_settings(filename, latest)
+  end
+rescue StandardError => e
+  echo "Window settings: save failed (#{e.message})."
 end
 
 # Set the grid column count (1-10, used when *cwflow is "row"), persist it,
@@ -562,8 +586,7 @@ def CreatureWindow.apply_grid_cols(window_settings, n)
   window_settings["creaturewindow"] ||= {}
   window_settings["creaturewindow"]["grid_cols"] = n
   CreatureWindow.save_window_settings(window_settings)
-  CreatureWindow::CMD_QUEUE.push("update_window")
-  CreatureWindow.refresh_creature_windows(CreatureWindow.current_targets_now)
+  CreatureWindow.request_redraw
   n
 end
 
@@ -575,8 +598,7 @@ def CreatureWindow.apply_grid_rows(window_settings, n)
   window_settings["creaturewindow"] ||= {}
   window_settings["creaturewindow"]["grid_rows"] = n
   CreatureWindow.save_window_settings(window_settings)
-  CreatureWindow::CMD_QUEUE.push("update_window")
-  CreatureWindow.refresh_creature_windows(CreatureWindow.current_targets_now)
+  CreatureWindow.request_redraw
   n
 end
 
@@ -889,7 +911,6 @@ end
 def CreatureWindow.ensure_runtime_state!
   @cw_recent_lines ||= []
   @cw_creature_timestamps ||= {}
-  @cw_creature_targeted ||= {}
   @cw_custom_status_cache ||= {}
   @cw_panic_until ||= {}
   @cw_time_to_kill_list ||= []
@@ -1007,9 +1028,7 @@ if Frontend.supports_room_window?
   _respond("<closeDialog id='CreatureWindow'/><openDialog type='dynamic' id='CreatureWindow' title='Creatures' target='CreatureWindow' resident='true'><dialogData id='CreatureWindow'></dialogData></openDialog>")
 end
 
-@cw_last_targets = []
 @cw_last_targets_snapshot = nil
-@cw_last_ui_refresh_at = Time.at(0)
 @cw_creature_timestamps = {}
 @cw_creature_status_changed = {}
 @cw_time_to_kill_list = []
@@ -1017,7 +1036,6 @@ end
 @cw_owned_room_kill_started_at = nil
 @cw_counted_dead_creature_ids = {}
 @cw_last_kill_activity_at = nil
-@cw_creature_targeted = {}
 @cw_custom_status_cache = {}
 @cw_creature_sequence = {}
 @cw_creature_sequence_next = 1
@@ -1353,6 +1371,7 @@ class CreatureWindowGtk
   # --- completely replace your old update_creatures with this ---
   def self.update_creatures(targets,
                             hazards:,
+                            dead_creatures: CreatureWindow.dead_creatures_now,
                             avg_ttk:,
                             last_ttk:,
                             kpm:,
@@ -1442,7 +1461,7 @@ class CreatureWindowGtk
 
       # *cwdead: fold dead creatures into the live grid below instead of
       # listing them separately further down.
-      dead_pool = CreatureWindow.dead_inline ? CreatureWindow.dead_creatures_now : []
+      dead_pool = CreatureWindow.dead_inline ? dead_creatures : []
 
       if CreatureWindow.target_next_inline?
         # Keep the current target inline with the others, in arrival order,
@@ -1476,7 +1495,7 @@ class CreatureWindowGtk
       # (skipped entirely when *cwdead already merged them into the grid
       # above).
       unless CreatureWindow.dead_inline
-        dead = CreatureWindow.dead_creatures_now
+        dead = dead_creatures
         add_full_row("")
         if CreatureWindow.header_mode == "text"
           add_full_row("Dead Creatures: #{dead.size}")
@@ -1525,12 +1544,18 @@ def CreatureWindow.creature_status_fix(status, name = nil, id = nil)
   custom_statuses = []
 
   if name&.match?(/cold wyrm/i)
-    if @cw_recent_lines.any? { |line| line =~ /cold wyrm plummets toward the ground.*radiating wall of devastation/i }
-      custom_statuses << "grounded"
-    elsif @cw_recent_lines.any? { |line| line =~ /cold wyrm's muscles bunch and she launches herself into the air/i }
-      custom_statuses << "airborne"
-    elsif @cw_recent_lines.any? { |line| line =~ /Corruscations of color play along a silver-scaled cold wyrm's scaled hide.*disrupting the attack/i }
-      custom_statuses << "shielded"
+    @cw_recent_lines.reverse_each do |line|
+      case line
+      when /cold wyrm plummets toward the ground.*radiating wall of devastation/i
+        custom_statuses << "grounded"
+      when /cold wyrm's muscles bunch and she launches herself into the air/i
+        custom_statuses << "airborne"
+      when /Corruscations of color play along a silver-scaled cold wyrm's scaled hide.*disrupting the attack/i
+        custom_statuses << "shielded"
+      else
+        next
+      end
+      break
     end
 
     # Cache logic
@@ -1756,7 +1781,7 @@ def CreatureWindow.ensure_hp_tracking!
   # a fresh value within 250ms of every :damage event -- this closes that
   # same gap for the in-window bar/text instead of waiting on the heartbeat.
   Combat::Tracker.on(:damage, name: 'creaturewindow_hp') do |_type, _data|
-    CreatureWindow::CMD_QUEUE.push("update_window") if CreatureWindow.target_hp_mode != "off"
+    CreatureWindow.request_redraw if CreatureWindow.target_hp_mode != "off"
   end
 
   return if Combat::Tracker.enabled?
@@ -2098,7 +2123,7 @@ def CreatureWindow.reset_empyrean_counts!
   @cw_empyrean_counted_ids = {}
   @cw_empyrean_kill_count = 0
   CreatureWindow.reset_empyrean_since_captain_count!
-  CreatureWindow::CMD_QUEUE.push("update_window")
+  CreatureWindow.request_redraw
 end
 
 def CreatureWindow.calculate_owned_room_kpm
@@ -2112,10 +2137,23 @@ def CreatureWindow.calculate_owned_room_kpm
   format("%.2f (%d)", kill_count / elapsed_minutes, kill_count)
 end
 
+def CreatureWindow.update_target_kills(targets, dead)
+  room = XMLData.room_count
+  if @cw_ttk_room != room
+    @cw_creature_timestamps.clear
+    @cw_ttk_room = room
+  end
+  target_id = current_target_id_for_display
+  target = targets.find { |npc| npc.id == target_id }
+  @cw_creature_timestamps[target.id] ||= Time.now if target
+  dead.each { |npc| track_creature_kill(npc.id, npc.name) }
+  live_ids = targets.to_h { |npc| [npc.id, true] }
+  @cw_creature_timestamps.delete_if { |id, _| !live_ids.key?(id) }
+end
+
 def CreatureWindow.track_creature_kill(creature_id, creature_name)
   CreatureWindow.ensure_runtime_state!
   return unless @cw_creature_timestamps[creature_id]
-  return unless @cw_creature_targeted[creature_id]
 
   time_alive = Time.now - @cw_creature_timestamps[creature_id]
   @cw_time_to_kill_list << time_alive
@@ -2125,7 +2163,6 @@ def CreatureWindow.track_creature_kill(creature_id, creature_name)
   CreatureWindow.register_kill_activity
 
   @cw_creature_timestamps.delete(creature_id)
-  @cw_creature_targeted.delete(creature_id)
   @cw_custom_status_cache.delete(creature_id)
   @cw_panic_until.delete(creature_id.to_s)
 end
@@ -2543,7 +2580,7 @@ end
 
 def CreatureWindow.refresh_bounty_ui
   CreatureWindow.parse_bounty_from_checkbounty
-  CreatureWindow::CMD_QUEUE.push("update_window")
+  CreatureWindow.request_redraw
   @cw_last_bounty_check = Time.now
 end
 
@@ -2858,7 +2895,7 @@ def CreatureWindow.run_skin_bounty_workflow
   ensure
     @cw_skin_workflow_running = false
     CreatureWindow.parse_bounty_from_checkbounty
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
   end
 end
 
@@ -2971,6 +3008,7 @@ end
 def CreatureWindow.hand_in_herbs_to_npc(npc)
   return unless npc
 
+  stalled_attempts = 0
   loop do
     held_herb = CreatureWindow.held_herb_for_turnin
     unless held_herb
@@ -2988,12 +3026,25 @@ def CreatureWindow.hand_in_herbs_to_npc(npc)
       break unless held_herb
     end
 
+    before_count = item_stack_count(held_herb)
     give_result = dothistimeout(
       "give ##{held_herb.id} to ##{npc.id}",
       6,
       /I'll need \d+ more samples|finish my concoction|This looks perfect|What is it you're trying to give|moves out of your reach|You hand|accepts/i
     )
     break if give_result.to_s =~ /What is it you're trying to give|moves out of your reach/i
+    break if give_result.to_s.match?(/finish my concoction|This looks perfect/i)
+    still_held = find_item_in_hands_by_id(held_herb.id)
+    accepted = give_result.to_s.match?(/I'll need \d+ more samples|You hand|accepts/i)
+    if accepted || !still_held || item_stack_count(still_held) < before_count
+      stalled_attempts = 0
+    else
+      stalled_attempts += 1
+      if stalled_attempts >= 2
+        respond "Creaturewindow: herb hand-in stalled on ##{held_herb.id}; checking bounty."
+        break
+      end
+    end
   end
 
   CreatureWindow.ask_bounty_and_sync(npc)
@@ -3392,7 +3443,7 @@ def CreatureWindow.run_herb_bounty_workflow
   ensure
     @cw_herb_workflow_running = false
     CreatureWindow.parse_bounty_from_checkbounty
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
   end
 end
 
@@ -3653,7 +3704,7 @@ def CreatureWindow.build_custom_layout1(targets, hazards, dead_creatures)
   out
 end
 
-def CreatureWindow.push_creatures_to_window(targets)
+def CreatureWindow.push_creatures_to_window(targets, hazards = CreatureWindow.current_hazards || [], dead_creatures = CreatureWindow.dead_creatures_now)
   curr_target_id = CreatureWindow.current_target_id_for_display
   output = "<dialogData id='CreatureWindow' clear='t' >"
 
@@ -3663,8 +3714,6 @@ def CreatureWindow.push_creatures_to_window(targets)
   # positioning, column count), so it short-circuits here before any of
   # that runs.
   if CreatureWindow.custom_layout1
-    hazards = CreatureWindow.current_hazards
-    dead_creatures = CreatureWindow.dead_creatures_now
     output += CreatureWindow.build_custom_layout1(targets, hazards, dead_creatures)
     output += "</dialogData>"
     _respond(output)
@@ -3756,10 +3805,8 @@ def CreatureWindow.push_creatures_to_window(targets)
   end
   hazard_col_width = CreatureWindow::HAZARD_COLUMN_WIDTH
   bounty_row_width = CreatureWindow::BOUNTY_ROW_WIDTH
-  hazards = CreatureWindow.current_hazards
   # Computed early (not just right before the dead-creature grid further
   # down) so the count is available for the combined header row too.
-  dead_creatures = CreatureWindow.dead_creatures_now
 
   # `cols` here is only the reference column count used for the hazard
   # grid and the header-row width math below -- the actual creature/dead
@@ -3871,13 +3918,7 @@ def CreatureWindow.push_creatures_to_window(targets)
     # Keep the current target inline with the others, in arrival order,
     # tagged with its sequence number and wrapped in asterisks -- instead of
     # floating it to a separate row at the top.
-    if (target_creature = targets.find { |t| t.id == curr_target_id })
-      unless @cw_creature_targeted[target_creature.id]
-        @cw_creature_timestamps[target_creature.id] = Time.now
-        @cw_creature_targeted[target_creature.id] = true
-      end
-    end
-
+    target_creature = targets.find { |t| t.id == curr_target_id }
     ordered_creatures = targets.sort_by { |t| CreatureWindow.sequence_number_for(t.id) || Float::INFINITY }
     # *cwdead: merge dead creatures into the same grid (in arrival order)
     # instead of listing them separately below.
@@ -3921,11 +3962,6 @@ def CreatureWindow.push_creatures_to_window(targets)
     end
 
     if target_creature
-      unless @cw_creature_targeted[target_creature.id]
-        @cw_creature_timestamps[target_creature.id] = Time.now
-        @cw_creature_targeted[target_creature.id] = true
-      end
-
       # Routed through creature_cell_xml (like every other creature) instead
       # of a hand-built <link>, so the target gets the same native HP bar
       # (creature_hp_bar_xml) as the rest of the grid in "bar" mode -- it
@@ -3964,12 +4000,6 @@ def CreatureWindow.push_creatures_to_window(targets)
     current_top += grid_rows * creature_row_height + row_height
   end
 
-  # Track creatures for killed/removed creatures
-  current_ids = targets.map(&:id)
-  (@cw_creature_timestamps.keys - current_ids).each do |missing_id|
-    creature_name = GameObj.npcs.find { |npc| npc.id == missing_id }&.name || "Unknown"
-    CreatureWindow.track_creature_kill(missing_id, creature_name)
-  end
 
   # Dead creature listing (dead_creatures itself was computed early, up
   # near hazards/cols, so it's available for the combined header row too)
@@ -4005,35 +4035,36 @@ def CreatureWindow.push_creatures_to_window(targets)
   _respond(output)
 end
 
-def CreatureWindow.targets_snapshot(targets)
+def CreatureWindow.targets_snapshot(targets, hazards = CreatureWindow.current_hazards || [])
   current_target = XMLData.current_target_id
   creature_part = targets
                   .map { |t| "#{t.id}:#{t.status}:#{t.name}" }
                   .sort
                   .join("|")
-  hazard_part = CreatureWindow.current_hazards
+  hazard_part = hazards
                               .map { |hazard| "#{hazard.id}:#{hazard.name}" }
                               .sort
                               .join("|")
   "#{creature_part}|hazards:#{hazard_part}|hazard_mode:#{CreatureWindow.hazard_display_mode}|current:#{current_target}|claim:#{CreatureWindow.claim_status_text}"
 end
 
-def CreatureWindow.refresh_creature_windows(targets)
+def CreatureWindow.refresh_creature_windows(targets, hazards = CreatureWindow.current_hazards || [])
   dead_creatures = CreatureWindow.dead_creatures_now
-  hazards = CreatureWindow.current_hazards
   CreatureWindow.assign_sequence_numbers!((targets || []) + dead_creatures)
+  CreatureWindow.update_target_kills(targets, dead_creatures)
   CreatureWindow.reset_kill_metrics_if_inactive(dead_creatures)
   CreatureWindow.track_owned_room_kills(dead_creatures)
   CreatureWindow.track_empyrean_kills(dead_creatures)
   kpm_display = CreatureWindow.calculate_owned_room_kpm
 
-  CreatureWindow.push_creatures_to_window(targets) if Frontend.supports_room_window?
+  CreatureWindow.push_creatures_to_window(targets, hazards, dead_creatures) if Frontend.supports_room_window?
 
   return unless CreatureWindow.gtk_enabled?
 
   CreatureWindowGtk.update_creatures(
     targets,
     hazards: hazards,
+    dead_creatures: dead_creatures,
     avg_ttk: CreatureWindow.calculate_avg_ttk,
     last_ttk: @cw_last_kill_time ? format("%.2f sec", @cw_last_kill_time) : "N/A",
     kpm: kpm_display,
@@ -4056,7 +4087,7 @@ DownstreamHook.remove(downstream_hook_id) rescue nil
 DownstreamHook.add(downstream_hook_id, proc do |line|
   begin
     CreatureWindow.push_recent_line(line.to_s.strip)
-    CreatureWindow::CMD_QUEUE.push("update_window") if CreatureWindow.track_panic_line(line.to_s)
+    CreatureWindow.request_redraw if CreatureWindow.track_panic_line(line.to_s)
     # DownstreamHook fires on the RAW server line (see
     # Game::Sge#process_downstream_hooks in lib/games.rb), before Lich's own
     # XML parser strips it down to plain text -- so a monster-bold-wrapped
@@ -4064,10 +4095,12 @@ DownstreamHook.add(downstream_hook_id, proc do |line|
     # nouns in combat text) would otherwise sit INSIDE the raw line and
     # break a plain contiguous-text match. Strip all tags first so the
     # captain-encounter-end patterns match regardless.
-    plain_line = line.to_s.gsub(/<[^>]*>/, '')
+    # A tag can split "captain" at any letter boundary.
+    next line unless line.match?(/captain|(?:captai|capta|capt|cap|ca|c)</i)
+    plain_line = line.include?('<') ? line.gsub(/<[^>]*>/, '') : line
     if plain_line =~ CreatureWindow::CAPTAIN_FLEE_PATTERN || plain_line =~ CreatureWindow::CAPTAIN_DEFEATED_PATTERN
       CreatureWindow.reset_empyrean_since_captain_count!
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
     end
   rescue StandardError => e
     echo "Creaturewindow line capture error: #{e.message}"
@@ -4076,19 +4109,20 @@ DownstreamHook.add(downstream_hook_id, proc do |line|
 end)
 
 UpstreamHook.add(upstream_hook_id, proc do |command|
+  next command unless command.match?(/\A\s*(?:<c>)?\*cw/i)
+  input = command.strip.sub(/\A<c>/i, '')
   window_settings = CreatureWindow.load_window_settings
-  window_settings["creaturewindow"] ||= {}
 
-  case command
-  when /\*cwbty/i
+  case input
+  when /\A\*cwbty\z/i
     CreatureWindow.display_bounty = !CreatureWindow.display_bounty
     window_settings["creaturewindow"]["display_bounty"] = CreatureWindow.display_bounty
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Bounty display: #{CreatureWindow.display_bounty ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwttk/i
+  when /\A\*cwttk\z/i
     enabled = !CreatureWindow.display_avg_ttk
     CreatureWindow.display_avg_ttk = enabled
     CreatureWindow.display_last_ttk = enabled
@@ -4097,13 +4131,13 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     window_settings["creaturewindow"]["display_last_ttk"] = CreatureWindow.display_last_ttk
     window_settings["creaturewindow"]["display_kpm"] = CreatureWindow.display_kpm
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Average TTK display: #{CreatureWindow.display_avg_ttk ? 'ON' : 'OFF'}"
     respond "Last TTK display: #{CreatureWindow.display_last_ttk ? 'ON' : 'OFF'}"
     respond "Kills per minute display: #{CreatureWindow.display_kpm ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwcol\s*(\d+)?/i
+  when /\A\*cwcol\s*(\d+)?\z/i
     if $1
       n = CreatureWindow.apply_grid_cols(window_settings, $1)
       respond "Grid columns: #{n} (used when *cwflow is row)"
@@ -4112,7 +4146,7 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     end
     nil
 
-  when /\*cwrow\s*(\d+)?/i
+  when /\A\*cwrow\s*(\d+)?\z/i
     if $1
       n = CreatureWindow.apply_grid_rows(window_settings, $1)
       respond "Grid rows: #{n} (used when *cwflow is col)"
@@ -4121,7 +4155,7 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     end
     nil
 
-  when /\*cwflow\s*(\S+)?/i
+  when /\A\*cwflow\s*(rows?|col(?:umns?)?)?\z/i
     modes = CreatureWindow::GRID_FLOWS
     requested = $1&.downcase
     requested = "col" if requested =~ /^col(umns?)?$/
@@ -4136,36 +4170,36 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     CreatureWindow.grid_flow = next_mode
     window_settings["creaturewindow"]["grid_flow"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = { "row" => "ROW (left-to-right first, then wraps top-to-bottom, using *cwcol's count)",
               "col" => "COLUMN (top-to-bottom first, then wraps left-to-right, using *cwrow's count)" }[next_mode]
     respond "Creaturewindow grid flow: #{label}"
     nil
 
-  when /\*cwdead/i
+  when /\A\*cwdead\z/i
     CreatureWindow.dead_inline = !CreatureWindow.dead_inline
     window_settings["creaturewindow"]["dead_inline"] = CreatureWindow.dead_inline
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow dead creatures kept inline: #{CreatureWindow.dead_inline ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwclaim/i
+  when /\A\*cwclaim\z/i
     CreatureWindow.display_claim = !CreatureWindow.display_claim
     window_settings["creaturewindow"]["display_claim"] = CreatureWindow.display_claim
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow claim status: #{CreatureWindow.display_claim ? 'SHOWN' : 'HIDDEN'}"
     nil
 
-  when /\*cwhazard/i
+  when /\A\*cwhazard\z/i
     modes = CreatureWindow::HAZARD_DISPLAY_MODES
     next_mode = modes[(modes.index(CreatureWindow.hazard_display_mode).to_i + 1) % modes.size]
     CreatureWindow.hazard_display_mode = next_mode
     window_settings["creaturewindow"]["hazard_display_mode"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = {
       "above" => "ABOVE creatures",
@@ -4176,13 +4210,13 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     respond "Creaturewindow hazard display: #{label}"
     nil
 
-  when /\*cwheaders/i
+  when /\A\*cwheaders\z/i
     modes = CreatureWindow::HEADER_MODES
     next_mode = modes[(modes.index(CreatureWindow.header_mode).to_i + 1) % modes.size]
     CreatureWindow.header_mode = next_mode
     window_settings["creaturewindow"]["header_mode"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = {
       "text"  => "TEXT (\"Creatures: N\" / \"Hazards: N\" / \"Dead Creatures: N\")",
@@ -4192,15 +4226,15 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     respond "Creaturewindow Creatures:/Hazards:/Dead Creatures: headers: #{label}"
     nil
 
-  when /\*cwcustom1/i
+  when /\A\*cwcustom1\z/i
     CreatureWindow.custom_layout1 = !CreatureWindow.custom_layout1
     window_settings["creaturewindow"]["custom_layout1"] = CreatureWindow.custom_layout1
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow custom layout 1: #{CreatureWindow.custom_layout1 ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwonslaught\s+timer\b/i
+  when /\A\*cwonslaught\s+timer\b\z/i
     CreatureWindow.onslaught_timer_enabled = !CreatureWindow.onslaught_timer_enabled
     window_settings["creaturewindow"]["onslaught_timer_enabled"] = CreatureWindow.onslaught_timer_enabled
     CreatureWindow.save_window_settings(window_settings)
@@ -4210,26 +4244,26 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
       # this on shows something right away.
       @cw_last_onslaught_check = Time.at(0)
     end
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow Gem Onslaught location/timer (*cwcustom1): #{CreatureWindow.onslaught_timer_enabled ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwonslaught\s+counter\b/i
+  when /\A\*cwonslaught\s+counter\b\z/i
     CreatureWindow.onslaught_counter_enabled = !CreatureWindow.onslaught_counter_enabled
     window_settings["creaturewindow"]["onslaught_counter_enabled"] = CreatureWindow.onslaught_counter_enabled
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow Empyrean kill counter (*cwcustom1): #{CreatureWindow.onslaught_counter_enabled ? 'ON' : 'OFF'}"
     nil
 
-  when /\*cwonslaught\b/i
+  when /\A\*cwonslaught\b\z/i
     respond "Usage: *cwonslaught timer | *cwonslaught counter"
     nil
 
-  when /\*cwicon\s+(\S+)\s+(reset|default)\s*\z/i
+  when /\A\*cwicon\s+(\S+)\s+(reset|default)\s*\z/i
     slot = $1.downcase
     if CreatureWindow.reset_custom_icon!(slot)
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
       respond "Creaturewindow #{slot} icon: reset to default"
     elsif CreatureWindow::CUSTOM_ICON_SLOTS.include?(slot)
       respond "Creaturewindow #{slot} icon is already at its default"
@@ -4238,40 +4272,40 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     end
     nil
 
-  when /\*cwicon\s+(\S+)\s+(.+?)\s*\z/i
+  when /\A\*cwicon\s+(\S+)\s+(.+?)\s*\z/i
     slot = $1.downcase
     requested = $2
     if !CreatureWindow::CUSTOM_ICON_SLOTS.include?(slot)
       respond "Creaturewindow: unknown icon slot '#{slot}' (expected: #{CreatureWindow::CUSTOM_ICON_SLOTS.join(', ')})"
     elsif CreatureWindow.set_custom_icon!(slot, requested)
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
       respond "Creaturewindow #{slot} icon updated"
     else
       respond "Creaturewindow: could not read an icon from '#{requested}'"
     end
     nil
 
-  when /\*cwicon\b/i
+  when /\A\*cwicon\b\z/i
     respond "Usage: *cwicon <#{CreatureWindow::CUSTOM_ICON_SLOTS.join('|')}> <emoji>"
     respond "       *cwicon <#{CreatureWindow::CUSTOM_ICON_SLOTS.join('|')}> reset"
     nil
 
-  when /\*cwtest/i
+  when /\A\*cwtest\z/i
     CreatureWindow.test_mode = !CreatureWindow.test_mode
     if CreatureWindow.test_mode
       CreatureWindow.generate_test_data!
     end
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow test mode: #{CreatureWindow.test_mode ? 'ON (24 fake creatures, 3 fake hazards)' : 'OFF'}"
     nil
 
-  when /\*cwstatus/i
+  when /\A\*cwstatus\z/i
     modes = CreatureWindow::SAGA_STATUS_MODES
     next_mode = modes[(modes.index(CreatureWindow.saga_status_mode).to_i + 1) % modes.size]
     CreatureWindow.saga_status_mode = next_mode
     window_settings["creaturewindow"]["saga_status_mode"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = {
       "text"    => "TEXT (plain status words)",
@@ -4281,7 +4315,7 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     respond "Creaturewindow Saga status display: #{label}"
     nil
 
-  when /\*cwtargetnext\s*(\S+)?/i
+  when /\A\*cwtargetnext\s*(off|numbers?|no[_-]?numbers?)?\z/i
     modes = CreatureWindow::TARGET_NEXT_MODES
     requested = $1&.downcase&.gsub(/[\s_-]+/, '_')
     requested = "no_numbers" if requested =~ /^no.?numbers?$/
@@ -4297,7 +4331,7 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     CreatureWindow.target_next_mode = next_mode
     window_settings["creaturewindow"]["target_next_mode"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = { "off" => "OFF (current target floats to top)",
               "numbers" => "NUMBERS (target stays in sequence, numbers shown)",
@@ -4305,14 +4339,14 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     respond "Creaturewindow target-next mode: #{label}"
     nil
 
-  when /\*cwhp/i
+  when /\A\*cwhp\z/i
     modes = CreatureWindow::TARGET_HP_MODES
     next_mode = modes[(modes.index(CreatureWindow.target_hp_mode).to_i + 1) % modes.size]
     CreatureWindow.target_hp_mode = next_mode
     window_settings["creaturewindow"]["target_hp_mode"] = next_mode
     CreatureWindow.save_window_settings(window_settings)
     CreatureWindow.ensure_hp_tracking! unless next_mode == "off"
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     label = {
       "off"  => "OFF",
@@ -4322,19 +4356,19 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     respond "Creaturewindow target HP display: #{label}"
     nil
 
-  when /\*cwtargetid/i
+  when /\A\*cwtargetid\z/i
     icons = CreatureWindow::TARGET_MARKER_ICONS
     next_index = (CreatureWindow.target_marker_index + 1) % icons.size
     CreatureWindow.target_marker_index = next_index
     window_settings["creaturewindow"]["target_marker_index"] = next_index
     CreatureWindow.save_window_settings(window_settings)
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
 
     preview = ["\u{2297}", "\u{2A01}", "\u{1F3AF}"][next_index]
     respond "Creaturewindow target marker icon: #{preview} (Saga emoji mode only)"
     nil
 
-  when /\*cwucs/i
+  when /\A\*cwucs\z/i
     CreatureWindow.ucs_mode = !CreatureWindow.ucs_mode
     window_settings["creaturewindow"]["ucs_mode"] = CreatureWindow.ucs_mode
     CreatureWindow.save_window_settings(window_settings)
@@ -4345,35 +4379,35 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
     # set. Same ensure_hp_tracking! helper *cwhp already uses; a no-op if
     # Combat::Tracker (or *cwhp) already turned it on.
     CreatureWindow.ensure_hp_tracking! if CreatureWindow.ucs_mode
-    CreatureWindow::CMD_QUEUE.push("update_window")
+    CreatureWindow.request_redraw
     respond "Creaturewindow UCS display: #{CreatureWindow.ucs_mode ? 'ON (Pos: N     Tup: Action under the current target)' : 'OFF'}"
     nil
 
-  when /\*cwherb/i
+  when /\A\*cwherb\z/i
     CreatureWindow::CMD_QUEUE.push("run_herb_bounty_workflow")
     nil
 
-  when /\*cwgem/i
+  when /\A\*cwgem\z/i
     CreatureWindow::CMD_QUEUE.push("run_gem_bounty_workflow")
     nil
 
-  when /\*cwguild/i
+  when /\A\*cwguild\z/i
     CreatureWindow::CMD_QUEUE.push("run_guild_bounty_workflow")
     nil
 
-  when /\*cwguard/i
+  when /\A\*cwguard\z/i
     CreatureWindow::CMD_QUEUE.push("run_guard_bounty_workflow")
     nil
 
-  when /\*cwfurrier/i
+  when /\A\*cwfurrier\z/i
     CreatureWindow::CMD_QUEUE.push("run_furrier_bounty_workflow")
     nil
 
-  when /\*cwskin/i
+  when /\A\*cwskin\z/i
     CreatureWindow::CMD_QUEUE.push("run_skin_bounty_workflow")
     nil
 
-  when /\*cwgtk/i
+  when /\A\*cwgtk\z/i
     CreatureWindow.use_gtk_window = !CreatureWindow.use_gtk_window
     respond "GTK Creaturewindow is now #{CreatureWindow.use_gtk_window ? 'ENABLED' : 'DISABLED'}."
 
@@ -4452,35 +4486,31 @@ Thread.new do
     rescue => e
       echo "Creaturewindow target command error: #{e.message}"
     ensure
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
     end
   end
 end
 
+next_snapshot_at = 0.0
+last_draw_at = -Float::INFINITY
 loop do
-  current_targets = CreatureWindow.current_targets_now
-  snapshot = CreatureWindow.targets_snapshot(current_targets)
-
-  # Refresh when creature/status snapshot changes or on heartbeat interval.
-  # Changes are capped at 2 redraws/sec: in an invasion a dozen creatures'
-  # stunned/prone flags flip nearly every 0.1s tick, and redrawing the
-  # whole window each time bogged the frontend down (10/29, empyrean captain).
-  since_refresh = Time.now - @cw_last_ui_refresh_at
-  if (snapshot != @cw_last_targets_snapshot && since_refresh >= 0.5) || since_refresh > 1.0
-    @cw_last_targets = current_targets
-    @cw_last_targets_snapshot = snapshot
-    @cw_last_ui_refresh_at = Time.now
-    CreatureWindow.refresh_creature_windows(current_targets)
+  now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  if now >= next_snapshot_at
+    next_snapshot_at = now + 0.5
+    current_targets = CreatureWindow.current_targets_now
+    hazards = CreatureWindow.current_hazards || []
+    snapshot = CreatureWindow.targets_snapshot(current_targets, hazards)
+    if CreatureWindow.take_redraw_request || snapshot != @cw_last_targets_snapshot || now - last_draw_at >= 1.0
+      CreatureWindow.refresh_creature_windows(current_targets, hazards)
+      @cw_last_targets_snapshot = snapshot
+      last_draw_at = now
+    end
   end
 
   # - when you flip one of the toggles via commands -
   unless CreatureWindow::CMD_QUEUE.empty?
     cmd = CreatureWindow::CMD_QUEUE.pop
-    if cmd == "update_window"
-      CreatureWindow.refresh_creature_windows(current_targets)
-      @cw_last_targets_snapshot = CreatureWindow.targets_snapshot(current_targets)
-      @cw_last_ui_refresh_at = Time.now
-    elsif cmd == "run_herb_bounty_workflow"
+    if cmd == "run_herb_bounty_workflow"
       CreatureWindow.run_herb_bounty_workflow
     elsif cmd == "run_gem_bounty_workflow"
       CreatureWindow.run_gem_bounty_workflow
@@ -4502,7 +4532,7 @@ loop do
     CreatureWindow.parse_bounty_from_checkbounty
     current_signature = CreatureWindow.bounty_state_signature
     if current_signature != previous_signature
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
       @cw_last_bounty_signature = current_signature
     end
     @cw_last_bounty_check = Time.now
@@ -4516,7 +4546,7 @@ loop do
     before_location = @cw_onslaught_location
     CreatureWindow.refresh_onslaught!
     if @cw_onslaught_active != before_active || @cw_onslaught_location != before_location
-      CreatureWindow::CMD_QUEUE.push("update_window")
+      CreatureWindow.request_redraw
     end
     @cw_last_onslaught_check = Time.now
   end
