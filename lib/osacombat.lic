@@ -43,7 +43,7 @@
 
 
 -----------------------------------------------------------------------
-	   OSACombat Version: 4.3.18 (November 22, 2026)
+	   OSACombat Version: 4.3.22 (November 29, 2026)
 	
 	   Usage:
 	   
@@ -62,7 +62,6 @@
 	 
 	 Change Log:
 	 
-    September 28, 2026 - Added Spirit Slayer (240) to the Buffs dropdown.
        October 3, 2026 - Eonake spear charging rewritten: reads Daybringer/Nightbringer each time, uses Eastern time
                          of day and indoors/outdoors, and fixes the analyze pattern, the Daylight name and the Ready
                          check.
@@ -121,6 +120,16 @@
                          right before the attack. Replaces the old Peggyanne-only attack messaging. Use Kneel
                          stands you up once the room has no living hostiles, so the leader can move you. Closing
                          waits out RT first and times every command, so a "Wait 1 sec." can't hang the exit.
+     November 23, 2026 - Debug logging for roundtime troubleshooting: while ;osadebug runs, osacombat logs each
+                         spell and attack it sends, what the game answered first, and the roundtime it saw.
+     November 26, 2026 - Meteor Swarm (525) as an attack spell waits for its Meteor Swarm cooldown instead of
+                         being cast into it.
+     November 27, 2026 - While Ardor of the Scourge is up, weapon assaults (Barrage, Flurry, Fury, Guardant
+                         Thrusts, Pummel, Thrash) can be used on cooldown. They still cost stamina.
+     November 29, 2026 - When your weapon infusion burns out mid-fight, osacombat stops attacking, goes to
+                         Defensive stance, re-infuses (same routine as on exit), then returns to your stance.
+                         Persona lines roll only when the attack or spell is actually sent (not every time an
+                         entry is checked), and now work on spell entries too.
 =end
 
 def osacombat_help_display
@@ -260,6 +269,25 @@ def combat_timed_put(cmd, pattern = /.+/)
 	result
 end
 
+# ---------- Debug logging ----------
+# Only while ;osadebug runs ($osa_combat_debug on): each event goes to osadebug's log with the
+# roundtime osacombat saw at that moment. Costs nothing when osadebug isn't running.
+def combat_debug(event, detail = nil)
+	return unless $osa_combat_debug && $osa_debug_queue
+	state = format("rt %.2f | cast %.2f | cast line hold %.2f | wait hold %.2f",
+		combat_rt_left, combat_rt_left(true), combat_cast_hold_left, combat_rt_hold_left)
+	$osa_debug_queue << "#{Time.now.strftime('%H:%M:%S.%L')} [osacombat] #{event}#{detail ? " -> #{detail}" : ""} || #{state}"
+rescue StandardError
+	nil
+end
+
+# A command osacombat is sending; osadebug ties a later "Wait N sec." back to it
+def combat_debug_send(cmd)
+	return unless $osa_combat_debug
+	$osa_debug_last_send = [cmd.to_s, Time.now]
+	combat_debug("SEND #{cmd}")
+end
+
 # Sends an attack and waits until the game reports its roundtime. fput returns on the first line
 # back, which for a big attack (Cyclone, Whirlwind and the like) comes long before the Roundtime
 # line, so an RT wait straight after saw no RT and the stance change went out mid-attack.
@@ -267,12 +295,17 @@ end
 def combat_act(cmd)
 	rt_before   = XMLData.roundtime_end.to_f
 	cast_before = XMLData.cast_roundtime_end.to_f
+	combat_persona_fire
+	combat_debug_send(cmd)
+	sent = Time.now
 	result = fput cmd
+	combat_debug("FIRST REPLY to #{cmd}", "#{format('%.2f', Time.now - sent)}s: #{result.to_s.strip[0, 80]}")
 	deadline = Time.now + 2.5
 	until Time.now > deadline
 		break if XMLData.roundtime_end.to_f != rt_before || XMLData.cast_roundtime_end.to_f != cast_before
 		sleep 0.05
 	end
+	combat_debug("RT SEEN for #{cmd}", (Time.now > deadline ? "none within 2.5s" : "#{format('%.2f', Time.now - sent)}s after send"))
 	result
 end
 
@@ -509,6 +542,20 @@ end
 # attack. Each line is sent to the game exactly as typed.
 def combat_persona_lines
 	Array(@combat_data["persona_lines"]).map { |l| l.to_s.strip }.reject(&:empty?)
+end
+
+# The entry about to fire is armed with combat_persona_arm; its one roll happens when the attack or
+# spell is actually sent (combat_act / can_cast_spell call combat_persona_fire). An entry that bails
+# out before sending (not available, on cooldown, conditions failed) never rolls.
+def combat_persona_arm(entry)
+	$osa_persona_entry = (entry && entry['persona']) ? entry : nil
+end
+
+def combat_persona_fire
+	entry = $osa_persona_entry
+	return unless entry
+	$osa_persona_entry = nil
+	combat_persona_line(entry)
 end
 
 def combat_persona_line(entry)
@@ -1315,6 +1362,31 @@ def infuse_weapon
 	end
 end
 
+# Weapon infusion (1625) can be redone: you know it, are level 29+, hold a weapon and have an
+# infusion spell set. Used on exit and when the infusion burns out mid-fight.
+def combat_reinfuse_ready?
+	Spell[1625].known? && Stats.level >= 29 && !GameObj.right_hand.id.nil? && !@combat_data["infusespell"].to_s.strip.empty?
+end
+
+# The infusion's flames went out ($osa_weapon_infusion_out, set by the downstream monitor): stop
+# attacking, wait out roundtime, go to Defensive (always Defensive, for safety, not your Defending
+# Stance), re-infuse, then go back to the stance you were in. Waits for mana without nagging.
+def combat_midfight_reinfuse
+	return unless $osa_weapon_infusion_out
+	unless combat_reinfuse_ready?
+		$osa_weapon_infusion_out = false
+		return
+	end
+	return unless Spell[@combat_data["infusespell"].to_s.strip].affordable?
+	$osa_weapon_infusion_out = false
+	respond "--- OSACombat: Your weapon infusion burned out. Re-infusing."
+	prior_stance = Char.stance.to_s
+	combat_wait_full_rt
+	combat_change_stance('defensive')
+	infuse_weapon
+	combat_change_stance(prior_stance) unless prior_stance.empty? || prior_stance =~ /defensive/i
+end
+
 def infuse_gear
 	return unless Spell[1604].known?
 	return if $osa_expired_gear.empty?
@@ -1977,9 +2049,25 @@ COMBAT_ASSAULT_QUIET = _osa_const unless defined?(COMBAT_ASSAULT_QUIET) && COMBA
 # after it can't land mid-assault (roundtime clears between strikes, so an RT wait alone can't tell).
 # Reads the game lines itself: it finishes on your closing line, a failure, or the target dying;
 # a "Distracted, you hesitate" line mid-assault is not the end unless no more strikes follow.
+# Ardor of the Scourge lets the weapon assaults ignore their cooldown (stamina is still spent), so
+# while it is up an assault only needs to be known and affordable.
+def combat_ardor_of_the_scourge?
+	Effects::Buffs.active?("Ardor of the Scourge")
+rescue StandardError
+	false
+end
+
+def combat_assault_available?(name)
+	return true if Weapon.available?(name)
+	return false unless combat_ardor_of_the_scourge? && Weapon.known?(name)
+	Weapon.affordable?(name)
+rescue StandardError
+	false
+end
+
 def combat_weapon_assault(name, verb)
 	return if combat_celerity_active?
-	return unless Weapon.available?(name) && !GameObj.target.nil? && GameObj.target.status != "dead"
+	return unless combat_assault_available?(name) && !GameObj.target.nil? && GameObj.target.status != "dead"
 	combat_stance_offensive
 	yield if block_given?
 	outcome = nil
@@ -2835,13 +2923,19 @@ def dispatch_attack_entry(entry)
 			fput "qstrike #{entry['quickstrike_value'].to_s.strip}"
 		end
 		# Anything cast since the last wait (health checks, support entries) may still be in RT
+		# Infusion burned out: re-infuse before the next attack
+		combat_midfight_reinfuse if $osa_weapon_infusion_out
+		combat_debug("ENTRY #{entry['type']}", "pre-attack RT wait starting#{entry['use_forcert'] ? ' (ForceRT: skipped)' : ''}")
+		prewait_start = Time.now
 		combat_wait_full_rt unless entry['use_forcert']
-		combat_persona_line(entry)
+		combat_debug("ENTRY #{entry['type']}", "pre-attack RT wait done after #{format('%.2f', Time.now - prewait_start)}s")
+		combat_persona_arm(entry)
 		$osa_forcert_active = entry['use_forcert'] ? true : false
 		combat_opener_begin if entry['opener'] && !opener_marked
 		combat_once_begin if entry['once_per_target'] && !once_marked
 		combat_mystic_strike(entry)
 		dispatch_attack(entry['type'], 0, 0, 0, 99, entry: entry, forcert: $osa_forcert_active)
+		combat_persona_arm(nil)
 		$osa_forcert_active = false
 		opener_marked = combat_opener_finish(entry) if entry['opener'] && !opener_marked
 		once_marked = combat_once_finish(entry) if entry['once_per_target'] && !once_marked
@@ -2969,7 +3063,9 @@ def dispatch_spell_entry(entry)
 		apply_entry_stance(entry)
 		combat_opener_begin if entry['opener'] && !opener_marked
 		combat_once_begin if entry['once_per_target'] && !once_marked
+		combat_persona_arm(entry)
 		can_cast_spell(spell_num, cast_type, 0, 0, 0, 99, warding, open_cast)
+		combat_persona_arm(nil)
 		opener_marked = combat_opener_finish(entry) if entry['opener'] && !opener_marked
 		once_marked = combat_once_finish(entry) if entry['once_per_target'] && !once_marked
 		health_monitor
@@ -3346,6 +3442,21 @@ _osa_const = {
 }
 ROOM_EFFECT_SPELLS = _osa_const unless defined?(ROOM_EFFECT_SPELLS) && ROOM_EFFECT_SPELLS == _osa_const
 
+# Attack spells with a cooldown of their own: skipped while that cooldown is up, so the routine
+# moves on to its next entry. Add a spell here as "number" => "cooldown name".
+_osa_const = {
+	"525" => "Meteor Swarm",
+}.freeze
+SPELL_COOLDOWNS = _osa_const unless defined?(SPELL_COOLDOWNS) && SPELL_COOLDOWNS == _osa_const
+
+def combat_spell_on_cooldown?(spell)
+	name = SPELL_COOLDOWNS[spell.to_s]
+	return false unless name
+	Effects::Cooldowns.active?(name)
+rescue StandardError
+	false
+end
+
 def can_cast_spell(spell, cast_type, stam_min, mana_min, enemy_min, enemy_max, warding, open_cast, base_var: nil)
 	spell = spell.to_s.strip
 	return if spell.empty? || spell == "0"
@@ -3362,6 +3473,7 @@ def can_cast_spell(spell, cast_type, stam_min, mana_min, enemy_min, enemy_max, w
 		echo "------==== You Do Not Know Spell #{spell}. Check Your Spell Settings. ==== ------"
 		return
 	end
+	return if combat_spell_on_cooldown?(spell)
 
 	# Room effect guard - don't recast if the effect is already present
 	if (pattern = ROOM_EFFECT_SPELLS[spell])
@@ -3446,14 +3558,16 @@ def can_cast_spell(spell, cast_type, stam_min, mana_min, enemy_min, enemy_max, w
 		combat_stance_offensive
 	end
 	combat_cmd_sent!
-	if open_cast
-		fput ["incant", spell, cast_type.empty? ? nil : cast_type, "open"].compact.join(" ")
-	else
-		get_target
-		fput ["incant", spell, cast_type.empty? ? nil : cast_type, "target"].compact.join(" ")
-	end
+	get_target unless open_cast
+	incant_cmd = ["incant", spell, cast_type.empty? ? nil : cast_type, open_cast ? "open" : "target"].compact.join(" ")
+	combat_persona_fire
+	combat_debug_send(incant_cmd)
+	incant_sent = Time.now
+	incant_reply = fput incant_cmd
+	combat_debug("FIRST REPLY to #{incant_cmd}", "#{format('%.2f', Time.now - incant_sent)}s: #{incant_reply.to_s.strip[0, 80]}")
 	anti_magic_check
 	wait_action_rt
+	combat_debug("AFTER CAST WAIT #{incant_cmd}", "#{format('%.2f', Time.now - incant_sent)}s since send")
 	combat_stance_defensive
 	health_monitor
 end
@@ -7467,7 +7581,7 @@ rescue StandardError
 	{}
 end
 
-self.save_script_data("version", "4.3.18 (November 22, 2026)", push: false)
+self.save_script_data("version", "4.3.22 (November 29, 2026)", push: false)
 #toggle_upstream if !upstream_is_enabled?
 require "yaml"
 require "gtk3"
@@ -7544,6 +7658,7 @@ $osacombat_group_spell_shield_start = nil
 
 $poaching              = false
 $osa_expired_gear      = []
+$osa_weapon_infusion_out = false
 $_osa_gc               = []   # GC anchor for living routine dialog signal handlers
 $osa_status_burst      = false
 $osa_anti_magic_room   = false
@@ -7684,9 +7799,7 @@ before_dying {
 		if !checkdead
 			combat_wait_full_rt
 			wait_while { running?("eloot") }
-			if (Spell[1625].known?) and (Stats.level >= 29) and !GameObj.right_hand.id.nil? and !@combat_data["infusespell"].to_s.strip.empty?
-				infuse_weapon
-			end
+			infuse_weapon if combat_reinfuse_ready?
 			infuse_gear if Spell[1604].known?
 			if Spell[630].known?
 				combat_wait_full_rt
@@ -7747,6 +7860,11 @@ DownstreamHook.add("osa_downstream_monitor", proc { |line|
 		$osa_healing_status = "diseased"
 		$osa_status_burst = true
 		GLib::Idle.add { combat_lnet_crew("I Am Diseased!"); false }
+	end
+	# Weapon infusion burned out ("A wisp of smoke rises up from your <weapon> as the violet flames
+	# surrounding it are extinguished.") - re-infused by combat_midfight_reinfuse
+	if line =~ /A wisp of smoke rises up from your .+ as the .+ flames surrounding it are extinguished/
+		$osa_weapon_infusion_out = true
 	end
 	# 1604 Heatless Fire expired - capture noun for re-infusion
 	if line =~ /^Your .+ (\w+) returns to normal\./
@@ -7809,6 +7927,7 @@ loop {
 		@hurl_needs_recovery = false
 	end
 	infuse_gear if Spell[1604].known? && !$osa_expired_gear.empty?
+	combat_midfight_reinfuse if $osa_weapon_infusion_out
 	check_dead
 	check_for_poaching if @combat_data["check_for_group"]
 	if GameObj.targets.any? { |t| t.status.to_s !~ /dead|gone/ } && !checkdead

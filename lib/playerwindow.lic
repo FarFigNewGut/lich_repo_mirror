@@ -718,6 +718,15 @@ module PlayerWindow
   # by the generic flare pattern.
   NOT_A_FLARE = /A glint of light catches your eye, and you notice|scintillating mote of gemstone dust/.freeze
 
+  # The dice math under an attack, cast or maneuver: AS/DS, UAF/UDF, CS/TD,
+  # [SMR/SSR result: ...] and "1d100: N + Modifiers: N == N". Combat DMG hides
+  # these, for attacks at you as well as yours; NUM and OFF show them.
+  # Second line of a flare already counted by the DMG summary (a somnis
+  # mace's mana drain spilling into you), so one flare isn't counted twice.
+  FLARE_FOLLOW_ON = /overflows into you!/.freeze
+
+  COMBAT_ROLL_LINE = /\A\s*(?:AS: [+-]?\d+ vs DS:|UAF: [+-]?\d+ vs UDF:|CS: [+-]?\d+ - TD:|\[(?:SMR|SSR|Roll) result:|\d+d100: -?\d+ \+ Modifiers:)/.freeze
+
   # Extra combat-adjacent noise hidden only in Combat ALL mode -- the stance
   # flipping, gear readying, sigil/buff upkeep and recovery messages that
   # repeat every fight but aren't part of the lich combat definitions.
@@ -2080,7 +2089,7 @@ end
 
 @pw_skip_next_line = false
 @pw_combat_block_active = false
-# DMG mode totals since the last prompt, per attacker: name => [damage, hits]
+# DMG mode totals since the last prompt, per attacker: name => [damage, hits, flares]
 @pw_damage_totals = {}
 @pw_damage_actor = nil
 @pw_inbound_attack_active = false
@@ -2097,10 +2106,17 @@ downstream_proc = proc { |line, _server_string|
     @pw_skip_next_line = false
     # One attacker: the attack line above already says who. More than one
     # (two players fighting before the same prompt): name each total.
-    named = @pw_damage_totals.size > 1
-    @pw_damage_totals.each do |actor, (total, hits)|
+    # A flare can land with no attacker known yet (no attack line since the
+    # last prompt): that leaves a 0-hit entry. It isn't a second attacker,
+    # so it doesn't trigger naming; its flares go to the one real attacker.
+    hit_entries = @pw_damage_totals.reject { |_, (_, hits, _)| hits.zero? }
+    stray_flares = @pw_damage_totals.select { |_, (_, hits, _)| hits.zero? }.sum { |_, (_, _, f)| f }
+    hit_entries.values.first[2] += stray_flares if hit_entries.size == 1
+    named = hit_entries.size > 1
+    hit_entries.each do |actor, (total, hits, flares)|
       who = named ? "#{actor || 'Unknown'}: " : ""
-      respond "   ... #{who}#{total} point#{'s' unless total == 1} of damage total (#{hits} hit#{'s' unless hits == 1})!"
+      flare_note = flares.positive? ? "(#{flares} flare#{'s' unless flares == 1})" : ""
+      respond "   ... #{who}#{total} point#{'s' unless total == 1} of damage total (#{hits} hit#{'s' unless hits == 1})#{flare_note}!"
     end
     @pw_damage_totals.clear
     @pw_damage_actor = nil
@@ -2122,7 +2138,8 @@ downstream_proc = proc { |line, _server_string|
   #               lines in that block also show as-is, one per hit;
   #               everything else the classifier recognizes as combat is
   #               dropped until the next death line or prompt.
-  #   "damage"  - same as "numbers", except every damage line in the
+  #   "damage"  - like "numbers" but without the rolls (AS/CS/SMR/d100
+  #               lines, see COMBAT_ROLL_LINE), and every damage line in the
   #               block is combined into a single
   #               "N points of damage total (M hits)!" summary emitted at
   #               the next prompt instead of showing each hit separately
@@ -2146,6 +2163,14 @@ downstream_proc = proc { |line, _server_string|
     # flavor lines get dropped -- always let them through.
     next line if line =~ PlayerWindow::NOT_A_FLARE
 
+    # Combat DMG: attack lines and the damage total stay, the rolls go.
+    # Checked before the classifier, so flare SMR rolls and rolls under an
+    # attack aimed at you (both passed through further down) go too.
+    if mode == "damage" && plain_line.match?(PlayerWindow::COMBAT_ROLL_LINE)
+      PlayerWindow.debug_filter("COMBAT DMG (roll)", line)
+      next nil
+    end
+
     # Combat ALL hides the routine stance/gear/buff upkeep messages too.
     if mode == "all" && plain_line.strip.match?(PlayerWindow::COMBAT_ALL_NOISE)
       PlayerWindow.debug_filter("COMBAT ALL (upkeep noise)", line)
@@ -2165,6 +2190,9 @@ downstream_proc = proc { |line, _server_string|
     # by the combat filter or let through by the inbound pass-through below.
     flare_hit = PlayerWindow.flare_line?(line) unless family == :flare
     if family == :flare || flare_hit
+      if mode == "damage" && !plain_line.match?(PlayerWindow::FLARE_FOLLOW_ON)
+        (@pw_damage_totals[@pw_damage_actor] ||= [0, 0, 0])[2] += 1
+      end
       if PlayerWindow.hide_flare?(line, plain_line)
         PlayerWindow.debug_filter("FLARE (...)", line)
         next nil
@@ -2187,7 +2215,7 @@ downstream_proc = proc { |line, _server_string|
       amount = result[:damage] if result.is_a?(Hash)
       next line unless amount.is_a?(Numeric)
 
-      entry = (@pw_damage_totals[@pw_damage_actor] ||= [0, 0])
+      entry = (@pw_damage_totals[@pw_damage_actor] ||= [0, 0, 0])
       entry[0] += amount
       entry[1] += 1
       PlayerWindow.debug_filter("COMBAT (damage, buffered)", line)
