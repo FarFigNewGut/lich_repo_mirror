@@ -1,200 +1,340 @@
-#type: gemstone-iv
 # DESCRIPTION:
-# This script automates playing the Indigo Pools game in Nyessem. It runs for 1 
-# attempt by default, or for a specific number of attempts if specified (e.g., ;poolbox 10).
-# If a prize box is awarded, it automatically opens it, forces the client to look 
-# inside, empties all contents hands-free into your designated global variable 
-# container (poolsack), and safely tosses the empty container away.
+# Automates playing the Indigo Pools game in Nyessem. Finishes any leftover
+# attempts first, then withdraws the exact number of requested event entries
+# via 'event ent inq 1' and plays each one until the trawl-caster confirms you
+# have no valid event entry remaining. Handles saltglass-lined boxes handed to
+# you or tossed at your feet (with silent ground checks), empties contents into
+# poolsack (pausing with an alert if your container gets full), tosses empty
+# boxes, and optionally rests when mind reaches 100% (traveling via ;go2 to
+# poolrestroom if set, sitting on a cushion if present, or resting in place).
 #
-# USAGE: 
-#   ;vars set poolsack=cloak   (Run once to set your desired container)
-#   ;vars set poolrest=true    (Run once to enable resting when mind is full)
-#   ;poolbox                   (Runs the game exactly 1 time)
-#   ;poolbox 20                (Runs the game exactly 20 times)
+# USAGE:
+#   ;vars set poolsack=cloak      (Run once to set your loot container)
+#   ;vars set poolrest=true       (Run once: true to rest at 100% mind, false to keep going)
+#   ;vars set poolrestroom=36682  (Optional: room ID to travel to for resting; rests in place if unset)
+#   ;poolbox                      (Withdraws and plays 1 full entry, after finishing any leftovers)
+#   ;poolbox 10                   (Withdraws and plays 10 full entries, after finishing any leftovers)
+#
+#   author: Lobsterman
+#     tags: mana trawl, autorest, inquisitor, indigo pools, event
+#  version: 1.0.5
 
 BOX_NAMES = ["box", "package", "coffer", "chest", "trunk", "casket"]
+FULL_SACK_REGEX = /won't fit|too heavy|can't hold any more|no more room|is full/i
 
-# Validation check 1: Ensure the user has set the global poolsack variable
+# Validation 1: poolsack
 if UserVars.poolsack.nil? || UserVars.poolsack.to_s.strip.empty?
   echo "*****************************************************************"
   echo "ERROR: You must set your global poolsack variable first!"
-  echo "Please type: ;vars set poolsack=your_container_name"
   echo "Example: ;vars set poolsack=cloak"
   echo "*****************************************************************"
   exit
 end
 
-# Validation check 2: Strict gatekeeper requiring poolrest to be explicitly true or false
-if UserVars.poolrest.nil? || UserVars.poolrest.to_s.strip.empty? || UserVars.poolrest.to_s.strip !~ /^(true|false)$/i
+# Validation 2: poolrest
+if UserVars.poolrest.nil? || UserVars.poolrest.to_s.strip !~ /^(true|false)$/i
   echo "*****************************************************************"
-  echo "ERROR: You must set your global poolrest variable to true or false!"
-  echo "Please type: ;vars set poolrest=true   (To rest when fried)"
-  echo "OR"
-  echo "Please type: ;vars set poolrest=false  (To fish straight through)"
+  echo "ERROR: You must set poolrest to true or false!"
+  echo "Example: ;vars set poolrest=true"
   echo "*****************************************************************"
   exit
 end
 
-# Set container from your global settings
 LOOT_CONTAINER = UserVars.poolsack.to_s.strip
-
-# Set resting boolean based on validated global user variable entry
 REST_WHEN_FULL = (UserVars.poolrest.to_s.strip =~ /^true$/i) ? true : false
 
-# Read attempts argument from the command line (defaults to 1 if empty)
-attempts = Script.current.vars.first ? Script.current.vars.first.to_i : 1
+# Optional resting room ID (0 if unset or invalid -> rests in place)
+raw_rest_room = UserVars.poolrestroom.to_s.strip
+REST_ROOM = (raw_rest_room =~ /^\d+$/) ? raw_rest_room.to_i : 0
 
-if attempts <= 0
-  exit
+entries_target = Script.current.vars[1] ? Script.current.vars[1].to_i : 1
+exit if entries_target <= 0
+
+def go_to_room(target_room_id)
+  return if target_room_id.nil? || target_room_id <= 0
+  return if Room.current.id == target_room_id
+
+  waitrt?
+  start_script "go2", [target_room_id.to_s]
+  wait_while { running?("go2") }
+  sleep 0.5
+end
+
+def stow_in_loot_container(item_id)
+  loop do
+    res = dothistimeout "put ##{item_id} in my #{LOOT_CONTAINER}", 3, /You put|You tuck|You place|won't fit|too heavy|can't hold any more|no more room|is full|\.\.\.wait/i
+
+    if res.is_a?(String) && res =~ /\.\.\.wait/
+      sleep 1
+      next
+    elsif res.is_a?(String) && res =~ FULL_SACK_REGEX
+      echo "*****************************************************************"
+      echo "!! LOOT CONTAINER FULL: #{LOOT_CONTAINER} cannot hold any more items! !!"
+      echo "Empty your #{LOOT_CONTAINER} and type: ;unpause #{Script.current.name}"
+      echo "*****************************************************************"
+      3.times { puts "\a" }
+      Script.pause
+      next
+    else
+      break
+    end
+  end
 end
 
 def manual_extraction(box_obj)
-    box_id = box_obj.id
-    holding_left = (GameObj.left_hand.id == box_id)
-    other_hand = holding_left ? GameObj.right_hand : GameObj.left_hand
-    other_hand_item_id = nil
+  box_id = box_obj.id
+  holding_left = (GameObj.left_hand.id == box_id)
+  other_hand = holding_left ? GameObj.right_hand : GameObj.left_hand
+  other_hand_item_id = nil
 
-    if other_hand && other_hand.id
-        other_hand_item_id = other_hand.id
-        fput "stow ##{other_hand_item_id}"
-        sleep 0.3
+  if other_hand && other_hand.id
+    other_hand_item_id = other_hand.id
+    fput "stow ##{other_hand_item_id}"
+    sleep 0.3
+  end
+
+  (box_obj.contents || []).each do |item|
+    get_res = dothistimeout "get ##{item.id} from ##{box_id}", 3, /You remove|You need a free hand|\.\.\.wait/
+    if get_res.is_a?(String) && get_res =~ /You need a free hand/
+      echo "!! HAND ERROR: Free a hand and type: ;unpause #{Script.current.name} !!"
+      Script.pause
+      fput "get ##{item.id} from ##{box_id}"
     end
+    sleep 0.2
 
-    box_obj.contents.each do |item|
-        get_res = dothistimeout "get ##{item.id} from ##{box_id}", 3, /You remove|You need a free hand|\.\.\.wait/
-        if get_res =~ /You need a free hand/
-            echo "*****************************************************************"
-            echo "!! HAND ERROR: Both hands are full! Please free a hand and type: ;unpause poolbox !!"
-            echo "*****************************************************************"
-            Script.pause("poolbox")
-            fput "get ##{item.id} from ##{box_id}"
-        end
-        sleep 0.2
+    stow_in_loot_container(item.id)
+    sleep 0.2
+  end
 
-        fput "put ##{item.id} in my #{LOOT_CONTAINER}"
-        sleep 0.2
-    end
-
-    if other_hand_item_id
-        fput "get ##{other_hand_item_id}"
-        sleep 0.2
-    end
+  if other_hand_item_id
+    fput "get ##{other_hand_item_id}"
+    sleep 0.2
+  end
 end
 
 def clean_up_box(box_obj)
-    box_id = box_obj.id
-    waitrt?
-    sleep 0.2
+  box_id = box_obj.id
+  waitrt?
+  sleep 0.2
 
-    res = dothistimeout "open ##{box_id}", 3, /You open|That is already open|\.\.\.wait/
-    if res =~ /\.\.\.wait/
-        sleep 1
-        return clean_up_box(box_obj)
-    end
-    sleep 0.3
-    
+  res = dothistimeout "open ##{box_id}", 3, /You open|That is already open|\.\.\.wait/
+  if res.is_a?(String) && res =~ /\.\.\.wait/
+    sleep 1
+    return clean_up_box(box_obj)
+  end
+  sleep 0.3
+
+  fput "look in ##{box_id}"
+  sleep 0.5
+
+  if box_obj.contents.nil? || box_obj.contents.empty?
     fput "look in ##{box_id}"
     sleep 0.5
-    
-    if box_obj.contents.nil? || box_obj.contents.empty?
-        fput "look in ##{box_id}"
-        sleep 0.5
-    end
+  end
 
-    empty_res = dothistimeout "empty ##{box_id} into my #{LOOT_CONTAINER}", 5, /falls in quite nicely|nothing will fit|\.\.\.wait/
-    
-    if empty_res =~ /\.\.\.wait/
-        sleep 1
-        return clean_up_box(box_obj)
-    elsif empty_res =~ /nothing will fit/
-        manual_extraction(box_obj)
-    end
+  empty_res = dothistimeout "empty ##{box_id} into my #{LOOT_CONTAINER}", 5, /falls in quite nicely|nothing will fit|nothing in there|gather the remaining|\.\.\.wait/
+  if empty_res.is_a?(String) && empty_res =~ /\.\.\.wait/
+    sleep 1
+    return clean_up_box(box_obj)
+  elsif empty_res.is_a?(String) && empty_res =~ /nothing will fit/
+    manual_extraction(box_obj)
+  end
 
-    waitrt?
+  waitrt?
+  fput "look in ##{box_id}"
+  sleep 0.5
+
+  if box_obj.contents && !box_obj.contents.empty?
+    echo "!! CRITICAL SAFETY CHECK: Box still has items inside! Attempting manual extraction..."
+    3.times { puts "\a" }
+    manual_extraction(box_obj)
+
     fput "look in ##{box_id}"
-    sleep 0.5
-
+    sleep 0.4
     if box_obj.contents && !box_obj.contents.empty?
-        echo "*****************************************************************"
-        echo "!! CRITICAL SAFETY CHECK: Box still has items inside !! "
-        echo "Attempting emergency manual extraction backup..."
-        echo "*****************************************************************"
-        3.times { puts "\a" }
-        
-        manual_extraction(box_obj)
-        
-        fput "look in ##{box_id}"
-        sleep 0.4
-        if box_obj.contents && !box_obj.contents.empty?
-            echo "[ERROR]: Box refuses to clear out. Halting script to protect items!"
-            Script.pause("poolbox")
-        end
+      echo "[ERROR]: Box refuses to clear out. Halting script to protect items!"
+      Script.pause
     end
+  end
 
-    waitrt?
-    fput "toss ##{box_id}"
-    sleep 0.2
+  waitrt?
+  fput "toss ##{box_id}"
+  sleep 0.2
 end
 
-def scan_and_clean_hands
-    action_taken = false
-    
-    [GameObj.left_hand, GameObj.right_hand].each do |hand|
-        next unless hand && hand.id
-        if hand.name =~ /aevarch/i
-            next
-        end
-        
-        if BOX_NAMES.any? { |box| hand.name =~ /#{box}/i }
-            clean_up_box(hand)
-            action_taken = true
-        else
-            fput "put ##{hand.id} in my #{LOOT_CONTAINER}"
-            sleep 0.2
-            action_taken = true
-        end
+def check_ground_for_box
+  found_ground_box = false
+  aevarch = [GameObj.left_hand, GameObj.right_hand].find { |h| h && h.name =~ /aevarch/i }
+
+  # Free a hand if both hands are currently occupied
+  if GameObj.left_hand.id && GameObj.right_hand.id && aevarch
+    fput "put ##{aevarch.id} in my #{LOOT_CONTAINER}"
+    sleep 0.3
+  end
+
+  hook_name = "poolbox_ground_squelch"
+  squelch_proc = proc do |server_string|
+    if server_string =~ /Get what\?|You already have that\.|^<prompt.*<\/prompt>$/
+      nil
+    else
+      server_string
     end
-    
-    return action_taken
+  end
+
+  begin
+    DownstreamHook.add(hook_name, squelch_proc)
+    silence_me
+    get_res = dothistimeout "get box", 2, /You pick up|You reach down|Get what\?|already have|need a free hand|\.\.\.wait/
+    silence_me
+
+    if get_res.is_a?(String) && get_res =~ /You pick up|You reach down/
+      DownstreamHook.remove(hook_name)
+      sleep 0.2
+      [GameObj.left_hand, GameObj.right_hand].each do |hand|
+        if hand && hand.id && hand.name =~ /box/i
+          clean_up_box(hand)
+          found_ground_box = true
+        end
+      end
+    end
+  ensure
+    DownstreamHook.remove(hook_name)
+    silence_me if Script.current.silent
+  end
+
+  # Pull aevarch back out if we stowed it
+  if aevarch && ![GameObj.left_hand.id, GameObj.right_hand.id].include?(aevarch.id)
+    fput "get ##{aevarch.id}"
+    sleep 0.3
+  end
+
+  found_ground_box
+end
+
+def scan_and_clean_hands(check_ground = false)
+  action_taken = false
+
+  [GameObj.left_hand, GameObj.right_hand].each do |hand|
+    next unless hand && hand.id
+    next if hand.name =~ /aevarch/i
+
+    if BOX_NAMES.any? { |box| hand.name =~ /#{box}/i }
+      clean_up_box(hand)
+      action_taken = true
+    else
+      stow_in_loot_container(hand.id)
+      sleep 0.2
+      action_taken = true
+    end
+  end
+
+  if check_ground
+    while check_ground_for_box
+      action_taken = true
+    end
+  end
+
+  action_taken
 end
 
 # Main Game Loop
-echo "*** Starting Indigo Pools loop for #{attempts} attempts. ***"
-echo "*** Loot destination: #{LOOT_CONTAINER} | Mind resting configured: #{REST_WHEN_FULL} ***"
+pool_room = Room.current.id
+check_ground_needed = false
+entries_withdrawn = 0
+total_casts = 0
+rest_location_label = REST_ROOM > 0 ? "Room ##{REST_ROOM}" : "in place"
 
-attempts.times do
-    waitrt?
-    scan_and_clean_hands
+echo "*** Starting Indigo Pools loop in Room ##{pool_room} for #{entries_target} new #{entries_target == 1 ? 'entry' : 'entries'} (+ any leftover attempts). ***"
+echo "*** Loot: #{LOOT_CONTAINER} | Rest: #{REST_WHEN_FULL} (#{rest_location_label}) ***"
 
-    # Dynamic resting logic reading straight from UserVars settings
-    if REST_WHEN_FULL && percentmind >= 100
-        echo "*** Mind is saturated (100%)! Halting loop until mind clears down to 80%... ***"
-        while percentmind > 80
-            sleep 15
-        end
-        echo "*** Mind has cleared down to #{percentmind}%. Resuming fishing attempts! ***"
-    end
+loop do
+  waitrt?
+  scan_and_clean_hands(check_ground_needed)
+  check_ground_needed = false
 
-    res = dothistimeout "waggle pool", 5, /remaining attempt|You won a|You waggle through|measured grace|sparkles mockingly|valid aevarch|\.\.\.wait/
+  if REST_WHEN_FULL && percentmind >= 100
+    if REST_ROOM > 0
+      echo "*** Mind is saturated (100%)! Traveling to Room ##{REST_ROOM} to rest... ***"
+      go_to_room(REST_ROOM)
 
-    if res =~ /\.\.\.wait/
-        sleep 1
-        redo
-    elsif res =~ /valid aevarch/
-        if scan_and_clean_hands
-            sleep 0.5
-            redo
-        end
-        fput "event ent inq 1"
-        sleep 0.5
-        redo
-    elsif res =~ /You won a|measured grace/
-        sleep 2
-        scan_and_clean_hands
+      if (GameObj.loot + GameObj.room_desc).any? { |obj| obj.name =~ /cushion/i }
+        dothistimeout "sit cushion", 3, /cushion|sit down|already sitting|not available|\.\.\.wait/
+      end
+      fput "sit" unless sitting?
+
+      while percentmind > 50
+        sleep 15
+      end
+
+      echo "*** Mind cleared to #{percentmind}%. Returning to pool (Room ##{pool_room})... ***"
+      fput "stand" unless standing?
+      waitrt?
+      go_to_room(pool_room)
     else
-        sleep 1
-        scan_and_clean_hands
+      echo "*** Mind is saturated (100%)! Resting in place until mind clears to 50%... ***"
+      while percentmind > 50
+        sleep 15
+      end
+      echo "*** Mind cleared to #{percentmind}%. Resuming fishing attempts! ***"
     end
+  end
+
+  outcome_regex = /You won a|undeniably whole|hums with your heartbeat|stronger pulse|unsure of itself, but functional|responds to your heartbeat|single flawless construct|sparkles mockingly|measured grace|at your feet|alongside you|valid event entry|valid aevarch|\.\.\.wait/
+  res = dothistimeout "waggle pool", 6, outcome_regex
+
+  if res.is_a?(String) && res =~ /\.\.\.wait/
+    sleep 1
+    next
+  elsif res.is_a?(String) && res =~ /valid event entry|valid aevarch/
+    if scan_and_clean_hands(true)
+      sleep 0.5
+      next
+    end
+
+    # Only exit once we have actually withdrawn and exhausted the requested number of entries
+    if entries_withdrawn >= entries_target
+      echo "*** All #{entries_withdrawn} #{entries_withdrawn == 1 ? 'entry' : 'entries'} exhausted after #{total_casts} total attempts! ***"
+      break
+    end
+
+    ent_res = dothistimeout "event ent inq 1", 3, /You grab a wisp of prismatic aevarch|don't have|no entries|0 left|none left|\.\.\.wait/i
+    if ent_res.is_a?(String) && ent_res =~ /You grab a wisp of prismatic aevarch/i
+      entries_withdrawn += 1
+      if ent_res =~ /leaving you with (\d+) left/i
+        echo "*** Grabbed entry #{entries_withdrawn}/#{entries_target}! (#{$1} entries remaining in stash) ***"
+      elsif ent_res =~ /none left redeemed/i
+        echo "*** Grabbed entry #{entries_withdrawn}/#{entries_target}! (0 entries remaining in stash) ***"
+      else
+        echo "*** Grabbed entry #{entries_withdrawn}/#{entries_target}! ***"
+      end
+      sleep 0.5
+      next
+    elsif ent_res.is_a?(String) && ent_res =~ /don't have|no entries|0 left|none left/i
+      echo "*****************************************************************"
+      echo "!! OUT OF EVENT ENTRIES: Stopping script! !!"
+      echo "*****************************************************************"
+      break
+    else
+      echo "!! Unexpected response from 'event ent inq 1' - pausing to check !!"
+      Script.pause
+      next
+    end
+  elsif res.is_a?(String) && res =~ /You won a|undeniably whole|hums with your heartbeat|stronger pulse|unsure of itself, but functional|responds to your heartbeat|single flawless construct|measured grace|at your feet|alongside you/
+    total_casts += 1
+    sleep 1.5
+    waitrt?
+    scan_and_clean_hands(true)
+    check_ground_needed = true
+  else
+    total_casts += 1
+    waitrt?
+    sleep 0.5
+    scan_and_clean_hands(false)
+  end
 end
 
-echo "*** Completed all #{attempts} attempts! ***"
+# Final sweep before finishing (with brief grace wait for delayed prize drops)
+sleep 2.0
+waitrt?
+scan_and_clean_hands(true)
+echo "*** Completed #{entries_withdrawn} #{entries_withdrawn == 1 ? 'entry' : 'entries'} (#{total_casts} total attempts)! ***"
