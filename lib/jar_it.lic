@@ -1,11 +1,12 @@
-# Gemstone IV Lich Script: jar_it.lic
-# Description: Clears hands with stow, scans worn and locker jar containers once via
-#              'locker manifest' / 'look in' to cache jar IDs/contents/full status in memory,
-#              prioritizes filling the fullest matching partial jar first, consolidates partial
-#              jars, displays jar status, and fetches specific jars.
+# Gemstone IV Lich Script: jar_it.lic (v73)
+# Description: Clears hands with stow, scans worn containers via 'inventory full' and
+#              locker containers via 'locker manifest' to cache jar IDs/contents/full
+#              status in memory, prioritizes filling the fullest matching partial jar first,
+#              consolidates partial jars (reserving 100-count skull jars for 100+ portion
+#              sets unless no 100+ sets exist), displays jar status, and fetches jars.
 # Usage: ;jar_it
 #        ;jar_it setup
-#        ;jar_it setup <reagent_bag> <worn_jar_bags> [locker_containers]
+#        ;jar_it setup <reagent_bags> <worn_jar_bags> [locker_containers]
 #        ;jar_it clean
 #        ;jar_it status
 #        ;jar_it <reagent_or_gem>
@@ -94,6 +95,16 @@ VALID_LOCKER_TOWNS = [
   "Family Vault",
   "Astral Vault"
 ]
+
+SKULL_JAR_PATTERN = /black-eyed skull-shaped jar/i
+
+def skull_jar_name?(name)
+  name.to_s =~ SKULL_JAR_PATTERN ? true : false
+end
+
+def jar_capacity_for_name(name)
+  skull_jar_name?(name) ? 100 : 20
+end
 
 def detect_locker_town
   loc = Room.current.location.to_s rescue ""
@@ -204,7 +215,6 @@ def jarable_item?(item, explicit_reagents)
   name = item.name.to_s.downcase.sub(/^(?:a|an|some)\s+/i, "").strip
   noun = item.noun.to_s.downcase
 
-  # Explicitly allow "essence of ..." even though its noun is "essence" or "water"/"air"/"earth"/"fire"
   return true if name =~ /^essence of /i
 
   return false if noun =~ /^(?:jar|beaker|bottle|flask|vial|cauldron|mortar|pestle|box|chest|coffer|strongbox|trunk|scroll|parchment|papyrus|vellum|palimpsest|wand|rod|staff|runestaff|ring|amulet|necklace|bracelet|earring|pin|brooch|crown|tiara|circlet|locket|medallion|band|torc|anklet|sword|dagger|axe|mace|bow|crossbow|shield|buckler|helm|greaves|gauntlets|boots|shoes|slippers|robes|armor|breastplate|gloves|socks|stockings|trousers|pants|shirt|tunic|skirt|dress|gown|pack|sack|bag|pouch|cloak|satchel|tote|rucksack|knapsack|haversack|bandolier|kit|case|scabbard|quiver|belt|coin|coins|silvers|note|scrip|ticket|key|lockpick|calipers|disk|herb|potions?|drink|food|tart|pie|ale|wine|water|lens)$/i
@@ -215,7 +225,6 @@ def jarable_item?(item, explicit_reagents)
 
   explicit_reagents.any? { |r| matches_reagent?(name, r) || name.include?(r.downcase) }
 end
-
 def find_worn_container(query)
   return nil if query.nil? || query.strip.empty?
   q = clean_container_label(query).downcase
@@ -268,13 +277,96 @@ def ensure_container_open_and_loaded(obj, is_room: false)
   !obj.contents.nil?
 end
 
+def parse_jar_line(line)
+  stripped = line.to_s.strip
+  return nil if stripped.empty?
+
+  # Remove trailing status tags like (marked) or (registered)
+  clean = stripped.gsub(/\s+\((?:marked|registered|worn|open|closed)\)/i, "").strip
+
+  if clean =~ /^((?:a|an|some)\s+.*?\b(?:jar|beaker|bottle))\s+containing\s+(.+?)(?:\s+\((\d+)\/(\d+)\))?$/i
+    jar_desc = $1.strip
+    contents = $2.strip.downcase
+    max_cap  = $4 ? $4.to_i : jar_capacity_for_name(jar_desc)
+    max_cap  = 100 if skull_jar_name?(jar_desc)
+    count    = $3 ? $3.to_i : 1
+    exact    = !$3.nil?
+    return {
+      jar_desc: jar_desc,
+      is_skull: skull_jar_name?(jar_desc),
+      contents: contents,
+      count: count,
+      max: max_cap,
+      full: exact ? (count >= max_cap && max_cap > 0) : false,
+      exact_count: exact
+    }
+  elsif clean =~ /^((?:a|an|some)\s+.*?\b(?:jar|beaker|bottle))(?:\s+\((\d+)\/(\d+)\))?$/i
+    jar_desc = $1.strip
+    max_cap  = $3 ? $3.to_i : jar_capacity_for_name(jar_desc)
+    max_cap  = 100 if skull_jar_name?(jar_desc)
+    return {
+      jar_desc: jar_desc,
+      is_skull: skull_jar_name?(jar_desc),
+      contents: nil,
+      count: 0,
+      max: max_cap,
+      full: false,
+      exact_count: true
+    }
+  end
+
+  nil
+end
+
+def fetch_inventory_full_sections
+  by_container = Hash.new { |h, k| h[k] = [] }
+  current_container = nil
+  capturing = false
+  finished = false
+
+  hook_name = "jar_it_invfull_#{Time.now.to_i}_#{rand(1000)}"
+  DownstreamHook.add(hook_name, proc do |server_string|
+    if capturing && server_string =~ /<prompt/i
+      capturing = false
+      finished = true
+    end
+
+    raw = server_string.gsub(/<[^>]+>/, "").rstrip
+    if raw =~ /^You are currently wearing:/i
+      capturing = true
+    elsif capturing && !raw.strip.empty?
+      if raw =~ /^ {4,}(.+)$/
+        if current_container
+          parsed = parse_jar_line($1.strip)
+          by_container[current_container] << parsed if parsed
+        end
+      elsif raw =~ /^ {1,3}(.+)$/
+        current_container = clean_container_label($1.strip).downcase
+      end
+    end
+    server_string
+  end)
+
+  begin
+    put "inventory full"
+    deadline = Time.now + 4.0
+    until finished || Time.now > deadline
+      sleep 0.05
+    end
+  ensure
+    DownstreamHook.remove(hook_name)
+  end
+
+  by_container
+end
+
 def fetch_locker_manifest_by_section(town)
   by_section = Hash.new { |h, k| h[k] = [] }
   current_section = nil
   capturing = false
   finished = false
 
-  hook_name = "jar_it_manifest_hook_#{Time.now.to_i}"
+  hook_name = "jar_it_manifest_#{Time.now.to_i}_#{rand(1000)}"
   DownstreamHook.add(hook_name, proc do |server_string|
     if capturing && server_string =~ /<prompt/i
       capturing = false
@@ -289,24 +381,9 @@ def fetch_locker_manifest_by_section(town)
     elsif capturing && !plain.empty?
       if plain =~ /^(?:In|On)\s+(?:a|an|the|your)\s+(.+?):$/i
         current_section = clean_container_label($1).downcase
-      elsif current_section && plain =~ /(?:an?|some)\s+(?:opalescent\s+)?(?:glass\s+)?(?:jar|beaker|bottle)\s+containing\s+(.+?)\s+\((\d+)\/(\d+)\)/i
-        contents = $1.strip.downcase
-        count = $2.to_i
-        max_cap = $3.to_i
-        by_section[current_section] << {
-          contents: contents,
-          count: count,
-          max: max_cap,
-          full: (count >= max_cap && max_cap > 0)
-        }
-      elsif current_section && plain =~ /^(?:an?|some)\s+(?:opalescent\s+)?(?:glass\s+)?(?:jar|beaker|bottle)(?:\s+\(\d+\/(\d+)\))?$/i
-        max_cap = $1 ? $1.to_i : 20
-        by_section[current_section] << {
-          contents: nil,
-          count: 0,
-          max: max_cap,
-          full: false
-        }
+      elsif current_section
+        parsed = parse_jar_line(plain)
+        by_section[current_section] << parsed if parsed
       end
     end
     server_string
@@ -325,51 +402,46 @@ def fetch_locker_manifest_by_section(town)
   by_section
 end
 
-def match_manifest_section_entries(manifest_by_section, bag_obj)
-  return nil if manifest_by_section.nil? || manifest_by_section.empty?
+def match_section_entries(section_map, bag_obj)
+  return nil if section_map.nil? || section_map.empty?
   bag_clean = clean_container_label(bag_obj.name).downcase
-  bag_noun = bag_obj.noun.to_s.downcase
+  bag_noun  = bag_obj.noun.to_s.downcase
 
-  return manifest_by_section[bag_clean] if manifest_by_section.key?(bag_clean)
+  return section_map[bag_clean] if section_map.key?(bag_clean)
 
-  key = manifest_by_section.keys.find do |sec|
+  key = section_map.keys.find do |sec|
     sec.include?(bag_clean) || bag_clean.include?(sec) || (!bag_noun.empty? && sec.split.last == bag_noun)
   end
 
-  key ? manifest_by_section[key] : nil
+  key ? section_map[key] : nil
 end
 
-def inspect_jar(jar, bag_obj, is_room: false)
+def inspect_jar_exact!(jar_info)
   clear
-  look_res = dothistimeout "look in ##{jar.id}", 3, /Inside .* you see|is empty|There is nothing/i
-
-  contents = nil
-  count = 0
-  is_full = false
+  look_res = dothistimeout "look in ##{jar_info[:id]}", 3, /Inside .* you see|is empty|There is nothing|I could not find/i
+  return false if look_res =~ /I could not find/i
 
   if look_res =~ /Inside .*? you see (\d+) portions? of ([^\.]+)\./i
-    count = $1.to_i
-    contents = $2.strip.downcase
-    is_full = (look_res =~ /It is full\./i || count >= 20) ? true : false
+    jar_info[:count] = $1.to_i
+    jar_info[:contents] = $2.strip.downcase
+    jar_info[:full] = (look_res =~ /It is full\./i || jar_info[:count] >= jar_info[:max]) ? true : false
+    jar_info[:exact_count] = true
   elsif look_res =~ /Inside .*? you see (?:some |an |a )?([^\.]+)\./i
-    count = 1
-    contents = $1.strip.downcase
-    is_full = (look_res =~ /It is full\./i) ? true : false
+    jar_info[:count] = 1
+    jar_info[:contents] = $1.strip.downcase
+    jar_info[:full] = (look_res =~ /It is full\./i || jar_info[:count] >= jar_info[:max]) ? true : false
+    jar_info[:exact_count] = true
+  elsif look_res =~ /is empty|There is nothing/i
+    jar_info[:count] = 0
+    jar_info[:contents] = nil
+    jar_info[:full] = false
+    jar_info[:exact_count] = true
   end
 
-  {
-    id: jar.id,
-    contents: contents,
-    count: count,
-    max: 20,
-    full: is_full,
-    bag_id: bag_obj.id,
-    bag_name: bag_obj.name,
-    is_room: is_room
-  }
+  true
 end
 
-def build_jar_inventory(active_jar_containers, manifest_by_section)
+def build_jar_inventory(active_jar_containers, inv_sections, manifest_sections)
   inventory = []
 
   active_jar_containers.each do |c|
@@ -378,88 +450,203 @@ def build_jar_inventory(active_jar_containers, manifest_by_section)
     jars = (bag_obj.contents || []).select { |item| item.noun =~ /jar|beaker|bottle/i || item.name =~ /\bjar\b/i }
     next if jars.empty?
 
-    if is_room
-      section_entries = match_manifest_section_entries(manifest_by_section, bag_obj)
-      if section_entries && !section_entries.empty?
-        unmatched_manifest = section_entries.dup
-        leftover_jars = []
-
-        jars.each do |jar|
-          after = jar.after_name.to_s.strip
-          if after =~ /^containing\s+(?:some\s+|an?\s+)?(.+)$/i
-            jcont = $1.strip.downcase
-            m_idx = unmatched_manifest.index { |m| m[:contents] == jcont }
-            if m_idx
-              m = unmatched_manifest.delete_at(m_idx)
-              inventory << {
-                id: jar.id,
-                contents: m[:contents],
-                count: m[:count],
-                max: m[:max],
-                full: m[:full],
-                bag_id: bag_obj.id,
-                bag_name: bag_obj.name,
-                is_room: true
-              }
-            else
-              leftover_jars << jar
-            end
-          elsif after.empty?
-            m_idx = unmatched_manifest.index { |m| m[:contents].nil? }
-            if m_idx
-              m = unmatched_manifest.delete_at(m_idx)
-              inventory << {
-                id: jar.id,
-                contents: nil,
-                count: 0,
-                max: m[:max],
-                full: false,
-                bag_id: bag_obj.id,
-                bag_name: bag_obj.name,
-                is_room: true
-              }
-            else
-              leftover_jars << jar
-            end
-          else
-            leftover_jars << jar
-          end
-        end
-
-        leftover_jars.each do |jar|
-          inventory << inspect_jar(jar, bag_obj, is_room: true)
-        end
-        next
-      end
-    end
+    source_map = is_room ? manifest_sections : inv_sections
+    section_entries = match_section_entries(source_map, bag_obj)
+    pool = section_entries ? section_entries.dup : []
 
     jars.each do |jar|
-      inventory << inspect_jar(jar, bag_obj, is_room: is_room)
+      full_desc = "#{jar.name} #{jar.after_name}".strip
+      is_skull  = skull_jar_name?(full_desc)
+      max_cap   = is_skull ? 100 : 20
+      after     = jar.after_name.to_s.strip
+
+      if after =~ /^containing\s+(?:some\s+|an?\s+)?(.+)$/i
+        jcont = $1.strip.downcase
+        m_idx = pool.index { |m| m[:contents] == jcont && m[:is_skull] == is_skull }
+        m_idx ||= pool.index { |m| m[:contents] == jcont }
+        if m_idx
+          m = pool.delete_at(m_idx)
+          inventory << {
+            id: jar.id,
+            name: jar.name,
+            is_skull: is_skull,
+            contents: m[:contents],
+            count: m[:count],
+            max: max_cap,
+            full: m[:exact_count] ? (m[:count] >= max_cap) : false,
+            exact_count: m[:exact_count],
+            bag_id: bag_obj.id,
+            bag_name: bag_obj.name,
+            orig_bag_id: bag_obj.id,
+            orig_bag_name: bag_obj.name,
+            is_room: is_room,
+            orig_is_room: is_room
+          }
+        else
+          inventory << {
+            id: jar.id,
+            name: jar.name,
+            is_skull: is_skull,
+            contents: jcont,
+            count: 1,
+            max: max_cap,
+            full: false,
+            exact_count: false,
+            bag_id: bag_obj.id,
+            bag_name: bag_obj.name,
+            orig_bag_id: bag_obj.id,
+            orig_bag_name: bag_obj.name,
+            is_room: is_room,
+            orig_is_room: is_room
+          }
+        end
+      else
+        m_idx = pool.index { |m| m[:contents].nil? && m[:is_skull] == is_skull }
+        m_idx ||= pool.index { |m| m[:contents].nil? }
+        pool.delete_at(m_idx) if m_idx
+        inventory << {
+          id: jar.id,
+          name: jar.name,
+          is_skull: is_skull,
+          contents: nil,
+          count: 0,
+          max: max_cap,
+          full: false,
+          exact_count: true,
+          bag_id: bag_obj.id,
+          bag_name: bag_obj.name,
+          orig_bag_id: bag_obj.id,
+          orig_bag_name: bag_obj.name,
+          is_room: is_room,
+          orig_is_room: is_room
+        }
+      end
     end
   end
 
   inventory
 end
 
-def return_jar_to_containers(jar_info, active_containers)
-  ordered = [active_containers.find { |c| c[:obj].id == jar_info[:bag_id] }].compact +
-            active_containers.reject { |c| c[:obj].id == jar_info[:bag_id] }
+def refresh_active_room_containers!(active_containers, jar_inventory)
+  active_containers.each do |c|
+    next unless c[:is_room]
+    old_id = c[:obj].id
+    fresh_obj = find_room_container(c[:query_name] || c[:obj].name)
+    if fresh_obj
+      c[:obj] = fresh_obj
+      ensure_container_open_and_loaded(fresh_obj, is_room: true)
+      if fresh_obj.id != old_id
+        jar_inventory.each do |j|
+          j[:bag_id] = fresh_obj.id if j[:bag_id] == old_id
+          j[:orig_bag_id] = fresh_obj.id if j[:orig_bag_id] == old_id
+        end
+      end
+    end
+  end
+end
+
+def resync_locker_jars!(jar_inventory, active_containers)
+  echo "=== Locker item IDs shifted; refreshing locker manifest and re-syncing IDs... ==="
+  refresh_active_room_containers!(active_containers, jar_inventory)
+  manifest_sections = fetch_locker_manifest_by_section(detect_locker_town)
+  claimed_ids = {}
+
+  jar_inventory.each do |j|
+    claimed_ids[j[:id]] = true unless j[:is_room]
+  end
+
+  active_containers.select { |c| c[:is_room] }.each do |c|
+    bag_obj = c[:obj]
+    section_entries = match_section_entries(manifest_sections, bag_obj)
+    pool = section_entries ? section_entries.dup : []
+    live_jars = (bag_obj.contents || []).select { |item| item.noun =~ /jar|beaker|bottle/i || item.name =~ /\bjar\b/i }
+
+    jar_inventory.select { |j| j[:is_room] && j[:bag_id] == bag_obj.id }.each do |j|
+      live = live_jars.find { |lj| lj.id == j[:id] && !claimed_ids[lj.id] }
+      if live
+        claimed_ids[live.id] = true
+        m_idx = pool.index { |m| m[:contents] == j[:contents] && m[:count] == j[:count] && m[:is_skull] == j[:is_skull] }
+        pool.delete_at(m_idx) if m_idx
+      else
+        j[:needs_rebind] = true
+      end
+    end
+
+    jar_inventory.select { |j| j[:is_room] && j[:bag_id] == bag_obj.id && j[:needs_rebind] }.each do |j|
+      m_idx = pool.index { |m| m[:contents] == j[:contents] && m[:count] == j[:count] && m[:is_skull] == j[:is_skull] }
+      m_idx ||= pool.index { |m| m[:contents] == j[:contents] && m[:is_skull] == j[:is_skull] }
+      pool.delete_at(m_idx) if m_idx
+
+      candidate = live_jars.find do |lj|
+        next if claimed_ids[lj.id]
+        full_desc = "#{lj.name} #{lj.after_name}".strip
+        next if skull_jar_name?(full_desc) != j[:is_skull]
+        after = lj.after_name.to_s.strip
+        if j[:contents].nil?
+          after.empty?
+        else
+          after =~ /^containing\s+(?:some\s+|an?\s+)?(.+)$/i && $1.strip.downcase == j[:contents]
+        end
+      end
+
+      if candidate
+        j[:id] = candidate.id
+        j[:name] = candidate.name
+        j[:bag_id] = bag_obj.id
+        j[:bag_name] = bag_obj.name
+        claimed_ids[candidate.id] = true
+      end
+      j.delete(:needs_rebind)
+    end
+  end
+end
+
+def get_jar_with_resync(jar_info, jar_inventory, active_containers)
+  2.times do
+    res = dothistimeout "get ##{jar_info[:id]} from ##{jar_info[:bag_id]}", 3, /You remove|Get what\?|I could not find|You need a free hand/i
+    return true if res =~ /You remove/i
+
+    if res =~ /You need a free hand/i
+      dothistimeout "stow all", 3, /You put|You are not holding anything/i
+      retry_res = dothistimeout "get ##{jar_info[:id]} from ##{jar_info[:bag_id]}", 3, /You remove|Get what\?|I could not find/i
+      return true if retry_res =~ /You remove/i
+    end
+
+    if jar_info[:is_room]
+      resync_locker_jars!(jar_inventory, active_containers)
+    else
+      break
+    end
+  end
+  false
+end
+
+def return_jar_to_containers(jar_info, active_containers, prefer_worn: false)
+  worn_list = active_containers.reject { |c| c[:is_room] }
+  room_list = active_containers.select { |c| c[:is_room] }
+  home      = active_containers.find { |c| c[:obj].id == jar_info[:bag_id] }
+
+  ordered = if prefer_worn
+    ([home].compact + worn_list + room_list).uniq
+  else
+    ([home].compact + active_containers).uniq
+  end
 
   ordered.each do |c|
     target_obj = c[:obj]
     res = dothistimeout "put ##{jar_info[:id]} in ##{target_obj.id}", 3, /You put|won't fit|too full|cannot fit|no room|closed/i
     if res =~ /You put/i
-      jar_info[:bag_id] = target_obj.id
+      jar_info[:bag_id]   = target_obj.id
       jar_info[:bag_name] = target_obj.name
-      jar_info[:is_room] = c[:is_room]
+      jar_info[:is_room]  = c[:is_room]
       return true
     elsif res =~ /closed/i
       dothistimeout "open ##{target_obj.id}", 3, /You open|already open/i
       retry_res = dothistimeout "put ##{jar_info[:id]} in ##{target_obj.id}", 3, /You put|won't fit|too full|cannot fit|no room/i
       if retry_res =~ /You put/i
-        jar_info[:bag_id] = target_obj.id
+        jar_info[:bag_id]   = target_obj.id
         jar_info[:bag_name] = target_obj.name
-        jar_info[:is_room] = c[:is_room]
+        jar_info[:is_room]  = c[:is_room]
         return true
       end
     end
@@ -468,13 +655,66 @@ def return_jar_to_containers(jar_info, active_containers)
   false
 end
 
+def stage_jar_in_worn_inventory(jar_info, jar_inventory, active_containers)
+  return true unless jar_info[:is_room]
+  worn_list = active_containers.reject { |c| c[:is_room] }
+  return false if worn_list.empty?
+
+  return false unless get_jar_with_resync(jar_info, jar_inventory, active_containers)
+
+  worn_list.each do |c|
+    target_obj = c[:obj]
+    res = dothistimeout "put ##{jar_info[:id]} in ##{target_obj.id}", 3, /You put|won't fit|too full|cannot fit|no room/i
+    if res =~ /You put/i
+      jar_info[:bag_id]   = target_obj.id
+      jar_info[:bag_name] = target_obj.name
+      jar_info[:is_room]  = false
+      return true
+    end
+  end
+
+  # Worn bag(s) full: put straight back into its locker container and work directly from there
+  orig = active_containers.find { |c| c[:obj].id == jar_info[:orig_bag_id] } || active_containers.find { |c| c[:is_room] }
+  if orig
+    dothistimeout "put ##{jar_info[:id]} in ##{orig[:obj].id}", 3, /You put/i
+    jar_info[:bag_id]   = orig[:obj].id
+    jar_info[:bag_name] = orig[:obj].name
+    jar_info[:is_room]  = true
+  end
+  false
+end
+
+def restore_staged_jar_to_locker(jar_info, jar_inventory, active_containers)
+  return unless jar_info[:orig_is_room] && !jar_info[:is_room]
+  return unless get_jar_with_resync(jar_info, jar_inventory, active_containers)
+
+  refresh_active_room_containers!(active_containers, jar_inventory)
+  orig = active_containers.find { |c| c[:obj].id == jar_info[:orig_bag_id] }
+  orig ||= active_containers.find { |c| c[:is_room] && clean_container_label(c[:obj].name).downcase == clean_container_label(jar_info[:orig_bag_name]).downcase }
+  orig ||= active_containers.find { |c| c[:is_room] }
+
+  if orig
+    res = dothistimeout "put ##{jar_info[:id]} in ##{orig[:obj].id}", 3, /You put|won't fit|too full|cannot fit|no room/i
+    if res =~ /You put/i
+      jar_info[:bag_id]      = orig[:obj].id
+      jar_info[:bag_name]    = orig[:obj].name
+      jar_info[:orig_bag_id] = orig[:obj].id
+      jar_info[:is_room]     = true
+      return
+    end
+  end
+
+  return_jar_to_containers(jar_info, active_containers, prefer_worn: true)
+end
+
 def print_summary(jar_inventory, unjarred_items = [])
   echo "============================================================"
   echo "                  JAR INVENTORY SUMMARY                     "
   echo "============================================================"
 
   occupied = jar_inventory.reject { |j| j[:contents].nil? || j[:count] <= 0 }
-  empty_count = jar_inventory.count { |j| j[:contents].nil? || j[:count] <= 0 }
+  empty_std   = jar_inventory.count { |j| (j[:contents].nil? || j[:count] <= 0) && !j[:is_skull] }
+  empty_skull = jar_inventory.count { |j| (j[:contents].nil? || j[:count] <= 0) && j[:is_skull] }
 
   if occupied.empty?
     echo "  No occupied jars found."
@@ -483,19 +723,20 @@ def print_summary(jar_inventory, unjarred_items = [])
     grouped.keys.sort.each do |reagent_name|
       jars = grouped[reagent_name]
       total_portions = jars.sum { |j| j[:count] }
-      full_jars = jars.count { |j| j[:full] }
-      partial_jars = jars.length - full_jars
-      echo sprintf("  %-32s | Jars: %2d (%d full, %d partial) | Portions: %3d",
-                   reagent_name, jars.length, full_jars, partial_jars, total_portions)
+      full_jars      = jars.count { |j| j[:full] }
+      partial_jars   = jars.length - full_jars
+      skull_tag      = jars.any? { |j| j[:is_skull] } ? " [100ct]" : ""
+      echo sprintf("  %-32s | Jars: %2d (%d full, %d partial) | Portions: %3d%s",
+                   reagent_name, jars.length, full_jars, partial_jars, total_portions, skull_tag)
     end
   end
 
   echo "------------------------------------------------------------"
-  echo "  Empty Jars Available: #{empty_count}  |  Total Jars Scanned: #{jar_inventory.length}"
+  echo "  Empty Jars: #{empty_std} standard (20ct), #{empty_skull} skull (100ct) | Total: #{jar_inventory.length}"
 
   if !unjarred_items.empty?
     echo "------------------------------------------------------------"
-    echo "  Unjarred Items Left in Reagent Bag (no matching/empty jar):"
+    echo "  Unjarred Items Left in Reagent Bag(s):"
     unjarred_grouped = unjarred_items.group_by { |name| name.downcase }
     unjarred_grouped.keys.sort.each do |item_name|
       echo sprintf("    - %-30s (x%d)", item_name, unjarred_grouped[item_name].length)
@@ -509,36 +750,13 @@ def show_help
   echo "============================================================"
   echo "                  JAR_IT SCRIPT COMMANDS                    "
   echo "============================================================"
-  echo "  ;jar_it"
-  echo "      Clears hands with STOW, scans all configured worn and"
-  echo "      locker jar containers via 'locker manifest' / 'look in',"
-  echo "      and jars all matching gems and reagents from your bag,"
-  echo "      always filling the fullest partial jar first."
-  echo ""
-  echo "  ;jar_it setup"
-  echo "      Opens the GTK setup window (pops in front) to pick your"
-  echo "      Reagent Bag, Worn Jar Containers, and Room Locker"
-  echo "      Containers (locker, bin, chest, trunk, wardrobe)."
-  echo ""
-  echo "  ;jar_it setup <reagent_bag> <worn_jars> [locker_containers]"
-  echo "      Saves container settings directly via command line."
-  echo "      Example: ;jar_it setup tote \"leather rucksack,sack\" \"locker,bin\""
-  echo ""
-  echo "  ;jar_it clean"
-  echo "      Consolidates duplicate non-full jars of the same"
-  echo "      gem or reagent across all configured containers."
-  echo ""
-  echo "  ;jar_it status"
-  echo "      Scans and displays a full summary of stored gems and"
-  echo "      reagents, portions, full/partial jars, and empty jars."
-  echo ""
-  echo "  ;jar_it <reagent_or_gem>"
-  echo "      Finds a jar containing <reagent_or_gem> (e.g., ';jar_it"
-  echo "      blood marble' or ';jar_it star ruby') and holds it."
-  echo ""
-  echo "  ;jar_it empty"
-  echo "      Finds an empty jar in your configured containers and"
-  echo "      places it into your hand."
+  echo "  ;jar_it          - Jars gems/reagents from configured bag(s)"
+  echo "  ;jar_it setup    - Opens 2-column GTK setup popup"
+  echo "  ;jar_it clean    - Consolidates partial jars (100ct skull"
+  echo "                     jars reserved for 100+ portion sets)"
+  echo "  ;jar_it status   - Displays stored gems/reagents summary"
+  echo "  ;jar_it <item>   - Fetches a jar containing <item>"
+  echo "  ;jar_it empty    - Fetches an empty jar"
   echo "============================================================"
 end
 
@@ -549,9 +767,7 @@ def query_worn_containers
   DownstreamHook.add("jar_it_inv_hook", proc do |server_string|
     plain = server_string.gsub(/<[^>]+>/, "").strip
     if plain =~ /^You are wearing\s+(.+)\./i
-      list_str = $1
-      parts = list_str.split(/,\s*(?:and\s+)?|\s+and\s+/)
-      parts.each do |p|
+      $1.split(/,\s*(?:and\s+)?|\s+and\s+/).each do |p|
         cleaned = clean_container_label(p)
         worn << cleaned unless cleaned.empty?
       end
@@ -588,19 +804,19 @@ def run_setup(cli_args)
   if !cli_args.empty?
     parts = cli_args.split(/\s+/, 3)
     if parts.length >= 2
-      r_bag = clean_container_label(parts[0])
+      r_bags = parts[0].split(",").map { |s| clean_container_label(s) }.reject(&:empty?)
       j_bags = parts[1].split(",").map { |s| clean_container_label(s) }.reject(&:empty?)
       l_bags = parts[2] ? parts[2].split(",").map { |s| clean_container_label(s) }.reject(&:empty?) : []
 
-      CharSettings["reagent_bag"] = r_bag
-      CharSettings["jar_bags"] = j_bags
+      CharSettings["reagent_bags"]      = r_bags
+      CharSettings["reagent_bag"]       = r_bags.first.to_s
+      CharSettings["jar_bags"]          = j_bags
       CharSettings["locker_containers"] = l_bags
       Settings.save
-      echo "=== Saved settings: Reagent Bag = '#{r_bag}', Worn Jars = #{j_bags.inspect}, Locker Containers = #{l_bags.inspect} ==="
+      echo "=== Saved: Reagent Bags=#{r_bags.inspect}, Worn Jars=#{j_bags.inspect}, Locker=#{l_bags.inspect} ==="
       return
     else
-      echo "*** Usage: ;jar_it setup <reagent_bag> <worn_jar_bags> [locker_containers] ***"
-      echo "*** Example: ;jar_it setup tote \"leather rucksack,large cloth sack\" \"locker,bin\" ***"
+      echo "*** Usage: ;jar_it setup <reagent_bags> <worn_jar_bags> [locker_containers] ***"
       return
     end
   end
@@ -611,128 +827,120 @@ def run_setup(cli_args)
     .reject { |o| o.name.to_s =~ /^several\b/i }
     .select { |o| o.noun.to_s =~ /locker|bin|chest|trunk|wardrobe|cabinet|crate|box|coffer|counter/i || o.name.to_s =~ /\b(?:locker|bin|chest|trunk|wardrobe)\b/i }
     .map { |o| clean_container_label(o.name) }
-  standard_lockers = ["locker", "bin", "chest", "trunk", "wardrobe"]
-  locker_choices = (detected_room + standard_lockers).uniq
+  locker_choices = (detected_room + ["locker", "bin", "chest", "trunk", "wardrobe"]).uniq
 
-  saved_r_bag = CharSettings["reagent_bag"].to_s
+  saved_r_bags = Array(CharSettings["reagent_bags"])
+  saved_r_bags = [CharSettings["reagent_bag"].to_s].reject(&:empty?) if saved_r_bags.empty?
   saved_j_bags = Array(CharSettings["jar_bags"])
   saved_l_bags = Array(CharSettings["locker_containers"])
 
   done = false
-  result_r_bag = nil
-  result_j_bags = nil
-  result_l_bags = nil
+  res_r = nil
+  res_j = nil
+  res_l = nil
 
   Gtk.queue do
     window = Gtk::Window.new(:toplevel)
     window.title = "Jar_It Setup"
-    window.set_default_size(460, 520)
+    window.set_default_size(740, 480)
     window.border_width = 12
     window.set_keep_above(true)
     window.set_urgency_hint(true)
 
-    vbox = Gtk::Box.new(:vertical, 8)
-    window.add(vbox)
+    outer_vbox = Gtk::Box.new(:vertical, 8)
+    window.add(outer_vbox)
 
-    vbox.pack_start(Gtk::Label.new("1. Select Reagent Bag (Worn):"), expand: false, fill: false, padding: 0)
-    r_combo = Gtk::ComboBoxText.new(entry: true)
-    worn_list.each { |w| r_combo.append_text(w) }
-    if !saved_r_bag.empty?
-      idx = worn_list.index { |w| w.downcase == saved_r_bag.downcase }
-      if idx
-        r_combo.active = idx
-      else
-        r_combo.child.text = saved_r_bag
-      end
-    elsif !worn_list.empty?
-      r_combo.active = 0
-    end
-    vbox.pack_start(r_combo, expand: false, fill: false, padding: 0)
+    cols_hbox = Gtk::Box.new(:horizontal, 14)
+    outer_vbox.pack_start(cols_hbox, expand: true, fill: true, padding: 0)
 
-    vbox.pack_start(Gtk::Label.new("2. Select Worn Jar Container(s):"), expand: false, fill: false, padding: 4)
-    worn_scroll = Gtk::ScrolledWindow.new
-    worn_scroll.set_policy(:automatic, :automatic)
-    worn_scroll.set_size_request(-1, 130)
-    worn_box = Gtk::Box.new(:vertical, 4)
-    worn_scroll.add(worn_box)
+    left_vbox = Gtk::Box.new(:vertical, 6)
+    cols_hbox.pack_start(left_vbox, expand: true, fill: true, padding: 0)
 
-    worn_checks = {}
+    left_vbox.pack_start(Gtk::Label.new("1. Select Reagent / Gem Bag(s) (Worn):"), expand: false, fill: false, padding: 0)
+    r_scroll = Gtk::ScrolledWindow.new
+    r_scroll.set_policy(:automatic, :automatic)
+    r_box = Gtk::Box.new(:vertical, 4)
+    r_scroll.add(r_box)
+
+    reagent_checks = {}
     worn_list.each do |w|
       cb = Gtk::CheckButton.new(w)
-      cb.active = saved_j_bags.any? { |s| s.downcase == w.downcase }
-      worn_box.pack_start(cb, expand: false, fill: false, padding: 0)
-      worn_checks[w] = cb
-    end
-    vbox.pack_start(worn_scroll, expand: true, fill: true, padding: 0)
-
-    vbox.pack_start(Gtk::Label.new("3. Select Room / Locker Jar Container(s) (used when present in room):"), expand: false, fill: false, padding: 4)
-    locker_scroll = Gtk::ScrolledWindow.new
-    locker_scroll.set_policy(:automatic, :automatic)
-    locker_scroll.set_size_request(-1, 130)
-    locker_box = Gtk::Box.new(:vertical, 4)
-    locker_scroll.add(locker_box)
-
-    locker_checks = {}
-    locker_choices.each do |l|
-      cb = Gtk::CheckButton.new(l)
-      cb.active = saved_l_bags.any? { |s| s.downcase == l.downcase }
-      locker_box.pack_start(cb, expand: false, fill: false, padding: 0)
-      locker_checks[l] = cb
-    end
-    vbox.pack_start(locker_scroll, expand: true, fill: true, padding: 0)
-
-    vbox.pack_start(Gtk::Label.new("Extra Room Container Names (optional, comma-separated):"), expand: false, fill: false, padding: 2)
-    extra_entry = Gtk::Entry.new
-    unmatched_saved_lockers = saved_l_bags.reject { |s| locker_choices.any? { |c| c.downcase == s.downcase } }
-    extra_entry.text = unmatched_saved_lockers.join(", ")
-    vbox.pack_start(extra_entry, expand: false, fill: false, padding: 0)
-
-    btn_box = Gtk::Box.new(:horizontal, 8)
-    save_btn = Gtk::Button.new(label: "Save Settings")
-    cancel_btn = Gtk::Button.new(label: "Cancel")
-    btn_box.pack_end(save_btn, expand: false, fill: false, padding: 0)
-    btn_box.pack_end(cancel_btn, expand: false, fill: false, padding: 0)
-    vbox.pack_start(btn_box, expand: false, fill: false, padding: 6)
-
-    save_btn.signal_connect("clicked") do
-      chosen_r = (r_combo.active_text || r_combo.child.text).to_s.strip
-      chosen_j = worn_checks.select { |_k, cb| cb.active? }.keys
-      chosen_l = locker_checks.select { |_k, cb| cb.active? }.keys
-      extra_l = extra_entry.text.to_s.split(",").map { |s| clean_container_label(s) }.reject(&:empty?)
-
-      result_r_bag = clean_container_label(chosen_r)
-      result_j_bags = chosen_j
-      result_l_bags = (chosen_l + extra_l).uniq
-      window.destroy
-      done = true
-    end
-
-    cancel_btn.signal_connect("clicked") do
-      window.destroy
-      done = true
-    end
-
-    window.signal_connect("destroy") do
-      done = true
-    end
-
-    window.show_all
-    window.present
-  end
-
-  wait_until { done }
-
-  if !result_r_bag.nil?
-    CharSettings["reagent_bag"] = result_r_bag
-    CharSettings["jar_bags"] = result_j_bags
-    CharSettings["locker_containers"] = result_l_bags
-    Settings.save
-    echo "=== Saved settings: Reagent Bag = '#{result_r_bag}', Worn Jars = #{result_j_bags.inspect}, Locker Containers = #{result_l_bags.inspect} ==="
-  else
-    echo "=== Setup cancelled. ==="
-  end
+      cb.active = saved_r_bags.any? { |s| s.downcase == w.downcase }
+r_box.pack_start(cb, expand: false, fill: false, padding: 0)
+reagent_checks[w] = cb
 end
-
+left_vbox.pack_start(r_scroll, expand: true, fill: true, padding: 0)
+left_vbox.pack_start(Gtk::Label.new("Extra Reagent Bag Names (comma-separated):"), expand: false, fill: false, padding: 2)
+extra_r_entry = Gtk::Entry.new
+extra_r_entry.text = saved_r_bags.reject { |s| worn_list.any? { |w| w.downcase == s.downcase } }.join(", ")
+left_vbox.pack_start(extra_r_entry, expand: false, fill: false, padding: 0)
+right_vbox = Gtk::Box.new(:vertical, 6)
+cols_hbox.pack_start(right_vbox, expand: true, fill: true, padding: 0)
+right_vbox.pack_start(Gtk::Label.new("2. Select Worn Jar Container(s):"), expand: false, fill: false, padding: 0)
+worn_scroll = Gtk::ScrolledWindow.new
+worn_scroll.set_policy(:automatic, :automatic)
+worn_box = Gtk::Box.new(:vertical, 4)
+worn_scroll.add(worn_box)
+worn_checks = {}
+worn_list.each do |w|
+cb = Gtk::CheckButton.new(w)
+cb.active = saved_j_bags.any? { |s| s.downcase == w.downcase }
+worn_box.pack_start(cb, expand: false, fill: false, padding: 0)
+worn_checks[w] = cb
+end
+right_vbox.pack_start(worn_scroll, expand: true, fill: true, padding: 0)
+right_vbox.pack_start(Gtk::Label.new("3. Select Room / Locker Jar Container(s):"), expand: false, fill: false, padding: 2)
+locker_scroll = Gtk::ScrolledWindow.new
+locker_scroll.set_policy(:automatic, :automatic)
+locker_box = Gtk::Box.new(:vertical, 4)
+locker_scroll.add(locker_box)
+locker_checks = {}
+locker_choices.each do |l|
+cb = Gtk::CheckButton.new(l)
+cb.active = saved_l_bags.any? { |s| s.downcase == l.downcase }
+locker_box.pack_start(cb, expand: false, fill: false, padding: 0)
+locker_checks[l] = cb
+end
+right_vbox.pack_start(locker_scroll, expand: true, fill: true, padding: 0)
+right_vbox.pack_start(Gtk::Label.new("Extra Room Container Names (comma-separated):"), expand: false, fill: false, padding: 2)
+extra_l_entry = Gtk::Entry.new
+extra_l_entry.text = saved_l_bags.reject { |s| locker_choices.any? { |c| c.downcase == s.downcase } }.join(", ")
+right_vbox.pack_start(extra_l_entry, expand: false, fill: false, padding: 0)
+btn_box = Gtk::Box.new(:horizontal, 8)
+save_btn   = Gtk::Button.new(label: "Save Settings")
+cancel_btn = Gtk::Button.new(label: "Cancel")
+btn_box.pack_end(save_btn, expand: false, fill: false, padding: 0)
+btn_box.pack_end(cancel_btn, expand: false, fill: false, padding: 0)
+outer_vbox.pack_start(btn_box, expand: false, fill: false, padding: 6)
+save_btn.signal_connect("clicked") do
+chosen_r = reagent_checks.select { |_k, cb| cb.active? }.keys
+extra_r  = extra_r_entry.text.to_s.split(",").map { |s| clean_container_label(s) }.reject(&:empty?)
+chosen_j = worn_checks.select { |_k, cb| cb.active? }.keys
+chosen_l = locker_checks.select { |_k, cb| cb.active? }.keys
+extra_l  = extra_l_entry.text.to_s.split(",").map { |s| clean_container_label(s) }.reject(&:empty?)
+res_r = (chosen_r + extra_r).uniq
+res_j = chosen_j
+res_l = (chosen_l + extra_l).uniq
+window.destroy
+done = true
+end
+cancel_btn.signal_connect("clicked") { window.destroy; done = true }
+window.signal_connect("destroy") { done = true }
+window.show_all
+window.present
+end
+wait_until { done }
+if !res_r.nil?
+CharSettings["reagent_bags"]      = res_r
+CharSettings["reagent_bag"]       = res_r.first.to_s
+CharSettings["jar_bags"]          = res_j
+CharSettings["locker_containers"] = res_l
+Settings.save
+echo "=== Saved: Reagent Bags=#{res_r.inspect}, Worn Jars=#{res_j.inspect}, Locker=#{res_l.inspect} ==="
+else
+echo "=== Setup cancelled. ==="
+end
+end
 # ---------------------------------------------------------
 # ARGUMENT ROUTING
 # ---------------------------------------------------------
@@ -745,16 +953,16 @@ if cmd == "help" || cmd == "?" || cmd == "--help"
 end
 
 if cmd == "setup" || cmd.start_with?("setup ")
-  sub = raw_args.sub(/^setup\s*/i, "").strip
-  run_setup(sub)
+  run_setup(raw_args.sub(/^setup\s*/i, "").strip)
   exit
 end
 
-reagent_bag_name = CharSettings["reagent_bag"].to_s
-worn_jar_names = Array(CharSettings["jar_bags"])
-locker_jar_names = Array(CharSettings["locker_containers"])
+reagent_bag_names = Array(CharSettings["reagent_bags"])
+reagent_bag_names = [CharSettings["reagent_bag"].to_s].reject(&:empty?) if reagent_bag_names.empty?
+worn_jar_names    = Array(CharSettings["jar_bags"])
+locker_jar_names  = Array(CharSettings["locker_containers"])
 
-if reagent_bag_name.empty? || (worn_jar_names.empty? && locker_jar_names.empty?)
+if reagent_bag_names.empty? || (worn_jar_names.empty? && locker_jar_names.empty?)
   echo "*** Containers are not configured yet! Run ';jar_it setup' first. ***"
   exit
 end
@@ -764,7 +972,7 @@ active_jar_containers = []
 worn_jar_names.each do |name|
   obj = find_worn_container(name)
   if obj
-    active_jar_containers << { obj: obj, is_room: false } if ensure_container_open_and_loaded(obj, is_room: false)
+    active_jar_containers << { obj: obj, is_room: false, query_name: name } if ensure_container_open_and_loaded(obj, is_room: false)
   else
     echo "*** Warning: Configured worn jar container '#{name}' not found on you. ***"
   end
@@ -773,7 +981,7 @@ end
 locker_jar_names.each do |name|
   obj = find_room_container(name)
   if obj
-    active_jar_containers << { obj: obj, is_room: true } if ensure_container_open_and_loaded(obj, is_room: true)
+    active_jar_containers << { obj: obj, is_room: true, query_name: name } if ensure_container_open_and_loaded(obj, is_room: true)
   end
 end
 
@@ -782,15 +990,17 @@ if active_jar_containers.empty?
   exit
 end
 
-has_room_lockers = active_jar_containers.any? { |c| c[:is_room] }
-manifest_by_section = has_room_lockers ? fetch_locker_manifest_by_section(detect_locker_town) : {}
+has_worn_jars     = active_jar_containers.any? { |c| !c[:is_room] }
+has_room_lockers  = active_jar_containers.any? { |c| c[:is_room] }
+inv_sections      = has_worn_jars ? fetch_inventory_full_sections : {}
+manifest_sections = has_room_lockers ? fetch_locker_manifest_by_section(detect_locker_town) : {}
 
 # ---------------------------------------------------------
-# STATUS MODE: ;jar_it status (no hand stowing or moving)
+# STATUS MODE: ;jar_it status
 # ---------------------------------------------------------
 if cmd == "status"
   echo "=== Inspecting jars across #{active_jar_containers.length} active container(s) ==="
-  jar_inventory = build_jar_inventory(active_jar_containers, manifest_by_section)
+  jar_inventory = build_jar_inventory(active_jar_containers, inv_sections, manifest_sections)
   print_summary(jar_inventory)
   exit
 end
@@ -801,7 +1011,6 @@ end
 if !GameObj.right_hand.id.nil? || !GameObj.left_hand.id.nil?
   dothistimeout "stow all", 3, /You put|You are not holding anything|You have nothing/i
   waitrt?
-
   if !GameObj.right_hand.id.nil? || !GameObj.left_hand.id.nil?
     echo "*** Could not clear hands with STOW! Please empty your hands and restart. ***"
     exit
@@ -812,14 +1021,13 @@ end
 # FETCH MODE: ;jar_it <reagent_or_gem> or ;jar_it empty
 # ---------------------------------------------------------
 if !cmd.empty? && cmd != "clean"
-  jar_inventory = build_jar_inventory(active_jar_containers, manifest_by_section)
+  jar_inventory = build_jar_inventory(active_jar_containers, inv_sections, manifest_sections)
 
   if cmd == "empty" || cmd == "empty jar"
-    echo "=== Searching #{active_jar_containers.length} active container(s) for an empty jar ==="
-    found_jar = jar_inventory.find { |j| j[:contents].nil? || j[:count] == 0 }
-
+    found_jar = jar_inventory.find { |j| (j[:contents].nil? || j[:count] == 0) && !j[:is_skull] }
+    found_jar ||= jar_inventory.find { |j| j[:contents].nil? || j[:count] == 0 }
     if found_jar
-      dothistimeout "get ##{found_jar[:id]} from ##{found_jar[:bag_id]}", 3, /You remove|Get what\?/i
+      get_jar_with_resync(found_jar, jar_inventory, active_jar_containers)
       echo "=== Grabbed empty jar (##{found_jar[:id]}) from #{found_jar[:bag_name]} ==="
     else
       echo "*** Could not find any empty jars in your configured containers! ***"
@@ -827,12 +1035,11 @@ if !cmd.empty? && cmd != "clean"
     exit
   end
 
-  echo "=== Searching #{active_jar_containers.length} active container(s) for a jar of '#{raw_args}' ==="
   matching_jars = jar_inventory.select { |j| matches_reagent?(j[:contents], cmd) }
   found_jar = matching_jars.max_by { |j| j[:count] }
 
   if found_jar
-    dothistimeout "get ##{found_jar[:id]} from ##{found_jar[:bag_id]}", 3, /You remove|Get what\?/i
+    get_jar_with_resync(found_jar, jar_inventory, active_jar_containers)
     echo "=== Grabbed jar of '#{raw_args}' (##{found_jar[:id]}, #{found_jar[:count]}/#{found_jar[:max]}) from #{found_jar[:bag_name]} ==="
   else
     echo "*** Could not find any jar containing '#{raw_args}' in your configured containers! ***"
@@ -844,210 +1051,297 @@ end
 # CLEAN MODE: ;jar_it clean
 # ---------------------------------------------------------
 if cmd == "clean"
-  echo "=== Scanning #{active_jar_containers.length} container(s) for duplicate non-full jars to combine ==="
-  scanned = build_jar_inventory(active_jar_containers, manifest_by_section)
-
-  partials_by_reagent = scanned
-    .select { |j| !j[:full] && !j[:contents].nil? && j[:count] > 0 }
-    .group_by { |j| j[:contents] }
-
+  echo "=== Scanning #{active_jar_containers.length} container(s) for sets to consolidate ==="
+  scanned = build_jar_inventory(active_jar_containers, inv_sections, manifest_sections)
   combined_any = false
 
-  partials_by_reagent.each do |reagent_name, group|
-    next if group.length < 2
+  # Helper to transfer portions from source jar into target jar
+  merge_pair = proc do |source, target, reagent_name|
+    stage_jar_in_worn_inventory(target, scanned, active_jar_containers) if target[:is_room]
+    stage_jar_in_worn_inventory(source, scanned, active_jar_containers) if source[:is_room]
 
-    combined_any = true
-    echo "=== Combining #{group.length} partial jars of #{reagent_name} ==="
+    loop do
+      break if source[:count] <= 0 || target[:full]
+      break unless get_jar_with_resync(source, scanned, active_jar_containers)
 
-    sorted = group.sort_by { |j| -j[:count] }
-    target = sorted.shift
+      shake_res = dothistimeout "shake ##{source[:id]}", 3, /give your jar a hard shake|That was the last|is empty|nothing in|need a free hand/i
 
-    sorted.each do |source|
-      if target[:full]
-        target = source
-        next
-      end
+      if shake_res =~ /That was the last|is empty|nothing in/i
+        source[:count] = 0
+        source[:contents] = nil
+        source[:full] = false
+        source[:exact_count] = true
+        return_jar_to_containers(source, active_jar_containers, prefer_worn: true)
 
-      loop do
-        break if source[:count] <= 0 || target[:full]
-
-        get_src = dothistimeout "get ##{source[:id]} from ##{source[:bag_id]}", 3, /You remove|Get what\?/i
-        break unless get_src =~ /You remove/i
-
-        shake_res = dothistimeout "shake ##{source[:id]}", 3, /give your jar a hard shake|That was the last|is empty|nothing in|need a free hand/i
-
-        if shake_res =~ /That was the last|is empty|nothing in/i
-          source[:count] = 0
-          source[:contents] = nil
-          return_jar_to_containers(source, active_jar_containers)
-
-          loose = [GameObj.right_hand, GameObj.left_hand].find { |h| !h.id.nil? && h.id != source[:id] }
-          if loose
-            dothistimeout "get ##{target[:id]} from ##{target[:bag_id]}", 3, /You remove|Get what\?/i
+        loose = [GameObj.right_hand, GameObj.left_hand].find { |h| !h.id.nil? && h.id != source[:id] }
+        if loose
+          if get_jar_with_resync(target, scanned, active_jar_containers)
             put_res = dothistimeout "put ##{loose.id} in ##{target[:id]}", 3, /into your|into the|You add|is full|won't fit|cannot|think better of mixing/i
             if put_res =~ /into your|into the|You add/i
+              target[:contents] ||= reagent_name
               target[:count] += 1
               target[:full] = true if put_res =~ /\bfull\b/i || target[:count] >= target[:max]
+              combined_any = true
             else
               target[:full] = true if put_res =~ /is full|won't fit|cannot/i
               dothistimeout "put ##{loose.id} in ##{source[:id]}", 3, /into your|into the|You add/i
               source[:count] += 1
               source[:contents] = reagent_name
             end
-            return_jar_to_containers(target, active_jar_containers)
+            return_jar_to_containers(target, active_jar_containers, prefer_worn: true)
           end
-          break
-        elsif shake_res =~ /give your jar a hard shake/i
-          source[:count] -= 1
-          source[:contents] = nil if source[:count] <= 0
+        end
+        break
+      elsif shake_res =~ /give your jar a hard shake/i
+        source[:count] -= 1
+        if source[:count] <= 0
+          source[:count] = 0
+          source[:contents] = nil
+          source[:full] = false
+        end
 
-          5.times do
-            break if [GameObj.right_hand, GameObj.left_hand].any? { |h| !h.id.nil? && h.id != source[:id] }
-            sleep 0.05
-          end
-          loose = [GameObj.right_hand, GameObj.left_hand].find { |h| !h.id.nil? && h.id != source[:id] }
+        5.times do
+          break if [GameObj.right_hand, GameObj.left_hand].any? { |h| !h.id.nil? && h.id != source[:id] }
+          sleep 0.05
+        end
+        loose = [GameObj.right_hand, GameObj.left_hand].find { |h| !h.id.nil? && h.id != source[:id] }
 
-          return_jar_to_containers(source, active_jar_containers)
+        # Always put source jar away BEFORE picking up target jar so a hand is free
+        return_jar_to_containers(source, active_jar_containers, prefer_worn: true)
 
-          if loose
-            dothistimeout "get ##{target[:id]} from ##{target[:bag_id]}", 3, /You remove|Get what\?/i
+        if loose
+          if get_jar_with_resync(target, scanned, active_jar_containers)
             put_res = dothistimeout "put ##{loose.id} in ##{target[:id]}", 3, /into your|into the|You add|is full|won't fit|cannot|think better of mixing/i
             if put_res =~ /into your|into the|You add/i
+              target[:contents] ||= reagent_name
               target[:count] += 1
-              if put_res =~ /\bfull\b/i || target[:count] >= target[:max]
-                target[:full] = true
-              end
-              return_jar_to_containers(target, active_jar_containers)
+              target[:full] = true if put_res =~ /\bfull\b/i || target[:count] >= target[:max]
+              return_jar_to_containers(target, active_jar_containers, prefer_worn: true)
+              combined_any = true
             else
               target[:full] = true if put_res =~ /is full|won't fit|cannot/i
-              return_jar_to_containers(target, active_jar_containers)
-              dothistimeout "get ##{source[:id]} from ##{source[:bag_id]}", 3, /You remove|Get what\?/i
-              dothistimeout "put ##{loose.id} in ##{source[:id]}", 3, /into your|into the|You add/i
-              source[:count] += 1
-              source[:contents] = reagent_name
-              return_jar_to_containers(source, active_jar_containers)
+              return_jar_to_containers(target, active_jar_containers, prefer_worn: true)
+              if get_jar_with_resync(source, scanned, active_jar_containers)
+                dothistimeout "put ##{loose.id} in ##{source[:id]}", 3, /into your|into the|You add/i
+                source[:count] += 1
+                source[:contents] = reagent_name
+                return_jar_to_containers(source, active_jar_containers, prefer_worn: true)
+              end
               break
             end
           end
-        else
-          return_jar_to_containers(source, active_jar_containers)
-          break
         end
-      end
-
-      if target[:full] && source[:count] > 0
-        target = source
+      else
+        return_jar_to_containers(source, active_jar_containers, prefer_worn: true)
+        break
       end
     end
   end
 
-  if combined_any
-    echo "=== Finished consolidating partial jars! ==="
-  else
-    echo "=== No duplicate partial jars found. Your containers are already clean! ==="
+  occupied_groups = scanned
+    .reject { |j| j[:contents].nil? || j[:count] <= 0 }
+    .group_by { |j| j[:contents] }
+
+  # Verify exact counts ONLY for worn jars that appear in multi-jar sets without exact counts
+  occupied_groups.each_value do |group|
+    next if group.length < 2
+    group.each do |j|
+      inspect_jar_exact!(j) unless j[:exact_count]
+    end
   end
 
-  print_summary(scanned)
-  exit
+  # Rank sets by highest total unconsolidated portions / most component jars first
+  ranked_reagents = occupied_groups.keys.sort_by do |r_name|
+    grp = occupied_groups[r_name]
+    unconsolidated_portions = grp.reject { |j| j[:is_skull] && j[:full] }.sum { |j| j[:count] }
+    [-unconsolidated_portions, -grp.length, r_name]
+  end
+
+  # Pass 1: Fill 100-count skull jars ONLY while remaining unconsolidated portions >= 100
+  ranked_reagents.each do |reagent_name|
+    group = occupied_groups[reagent_name]
+    next if group.length < 2
+
+    loop do
+      active_non_full_skulls = group.select { |j| j[:is_skull] && !j[:full] }
+      std_jars               = group.select { |j| !j[:is_skull] && j[:count] > 0 }
+      remaining_portions     = active_non_full_skulls.sum { |j| j[:count] } + std_jars.sum { |j| j[:count] }
+
+      target_skull = active_non_full_skulls.max_by { |j| j[:count] }
+
+      # Only claim an empty 100ct skull jar if remaining portions >= 100
+      if target_skull.nil? && remaining_portions >= 100
+        empty_skull = scanned.find { |j| j[:is_skull] && (j[:contents].nil? || j[:count] == 0) }
+        if empty_skull
+          empty_skull[:contents] = reagent_name
+          empty_skull[:count]    = 0
+          empty_skull[:full]     = false
+group << empty_skull
+target_skull = empty_skull
+end
+end
+break if target_skull.nil?
+sources = (active_non_full_skulls.reject { |j| j[:id] == target_skull[:id] }.sort_by { |j| j[:count] }) +
+(std_jars.sort_by { |j| j[:count] })
+break if sources.empty?
+echo "=== Consolidating #{reagent_name} (#{remaining_portions} portions -> 100ct skull jar) ==="
+sources.each do |src|
+break if target_skull[:full]
+merge_pair.call(src, target_skull, reagent_name)
+end
+break unless target_skull[:full]
+end
+end
+
+# Pass 2: Fallback if NO 100+ sets remain and empty 100ct skull jars are still unused,
+# consolidate the largest multi-jar (< 100 portion) sets into any remaining empty skull jars
+
+ranked_reagents.each do |reagent_name|
+empty_skull = scanned.find { |j| j[:is_skull] && (j[:contents].nil? || j[:count] == 0) }
+break if empty_skull.nil?
+group = occupied_groups[reagent_name]
+std_jars = group.select { |j| !j[:is_skull] && j[:count] > 0 }
+next if std_jars.length < 2
+empty_skull[:contents] = reagent_name
+empty_skull[:count]    = 0
+empty_skull[:full]     = false
+group << empty_skull
+echo "=== Fallback: Consolidating #{reagent_name} (#{std_jars.sum { |j| j[:count] }} portions -> remaining 100ct skull jar) ==="
+std_jars.sort_by { |j| j[:count] }.each do |src|
+break if empty_skull[:full]
+merge_pair.call(src, empty_skull, reagent_name)
+end
+end
+
+# Pass 3: Consolidate ALL remaining partial 20-count jars for every reagent
+
+ranked_reagents.each do |reagent_name|
+group = occupied_groups[reagent_name]
+partials_20 = group.select { |j| !j[:is_skull] && !j[:full] && j[:count] > 0 }
+next if partials_20.length < 2
+echo "=== Consolidating #{partials_20.length} partial 20ct jars of #{reagent_name} ==="
+sorted = partials_20.sort_by { |j| -j[:count] }
+target = sorted.shift
+sorted.each do |src|
+target = sorted.find { |p| !p[:full] && p[:count] > 0 && p[:id] != src[:id] } if target[:full]
+break if target.nil?
+next if src[:count] <= 0
+merge_pair.call(src, target, reagent_name)
+target = src if target[:full] && src[:count] > 0
+end
+end
+
+# Restore any locker jars staged in worn inventory back to their original locker containers
+
+staged_jars = scanned.select { |j| j[:orig_is_room] && !j[:is_room] }
+unless staged_jars.empty?
+echo "=== Returning #{staged_jars.length} staged jar(s) back to locker containers ==="
+staged_jars.each do |sj|
+restore_staged_jar_to_locker(sj, scanned, active_jar_containers)
+end
+end
+if combined_any
+echo "=== Finished consolidating partial jars! ==="
+else
+echo "=== No duplicate partial jars needed consolidation! ==="
+end
+print_summary(scanned)
+exit
 end
 
 # ---------------------------------------------------------
-# DEFAULT MODE: ;jar_it (Cache jars once and store all gems & reagents)
+
+
+# DEFAULT MODE: ;jar_it (Scan configured reagent bags & jar items)
+
+
 # ---------------------------------------------------------
-reagent_bag_obj = find_worn_container(reagent_bag_name)
-if reagent_bag_obj.nil?
-  echo "*** Could not find container '#{reagent_bag_name}' worn on you! Run ';jar_it setup' to configure. ***"
-  exit
+
+reagent_bag_objs = []
+reagent_bag_names.each do |rname|
+obj = find_worn_container(rname)
+if obj
+ensure_container_open_and_loaded(obj, is_room: false)
+reagent_bag_objs << obj
+else
+echo "*** Warning: Configured reagent bag '#{rname}' not found on you. ***"
 end
-
-ensure_container_open_and_loaded(reagent_bag_obj, is_room: false)
-
-echo "=== Scanning jars across #{active_jar_containers.length} active container(s) ==="
-jar_inventory = build_jar_inventory(active_jar_containers, manifest_by_section)
+end
+if reagent_bag_objs.empty?
+echo "*** None of your configured reagent bags were found on you! Run ';jar_it setup' to check your settings. ***"
+exit
+end
+echo "=== Caching jars across #{active_jar_containers.length} active container(s) ==="
+jar_inventory = build_jar_inventory(active_jar_containers, inv_sections, manifest_sections)
 echo "=== Cached #{jar_inventory.length} jars in memory ==="
-
-items_to_jar = (reagent_bag_obj.contents || []).select { |item| jarable_item?(item, reagents) }
 unjarred_items = []
 incompatible_jars_by_item = Hash.new { |h, k| h[k] = [] }
-
+reagent_bag_objs.each do |bag_obj|
+items_to_jar = (bag_obj.contents || []).select { |item| jarable_item?(item, reagents) }
 items_to_jar.each do |item|
-  item_name = item.name.to_s.strip
-  plural_name = pluralize_reagent(item_name)
-
-  # Priority 1: Always pick the FULLEST non-full jar already containing this item first
-  has_candidate = jar_inventory
-    .select { |j| !j[:full] && !incompatible_jars_by_item[item_name.downcase].include?(j[:id]) && matches_reagent?(j[:contents], item_name) }
-    .max_by { |j| j[:count] }
-
-  # Priority 2: Empty jar if no partial match exists
-  has_candidate ||= jar_inventory.find { |j| !j[:full] && j[:contents].nil? }
-
-  if has_candidate.nil?
-    unjarred_items << item_name
-    next
-  end
-
-  res = dothistimeout "get ##{item.id} from ##{reagent_bag_obj.id}", 3, /You remove|Get what\?|Could not find/i
-  unless res =~ /You remove/i
-    next
-  end
-
-  jar_stored = false
-
-  loop do
-    # Re-evaluate candidates dynamically, always selecting the fullest matching partial jar first
-    target_jar = jar_inventory
-      .select { |j| !j[:full] && !incompatible_jars_by_item[item_name.downcase].include?(j[:id]) && matches_reagent?(j[:contents], item_name) }
-      .max_by { |j| j[:count] }
-
-    target_jar ||= jar_inventory.find { |j| !j[:full] && j[:contents].nil? }
-
-    break if target_jar.nil?
-
-    get_jar = dothistimeout "get ##{target_jar[:id]} from ##{target_jar[:bag_id]}", 3, /You remove|Get what\?/i
-    unless get_jar =~ /You remove/i
-      target_jar[:full] = true
-      next
-    end
-
-    clear
-    jar_res = dothistimeout "put ##{item.id} in ##{target_jar[:id]}", 3, /into your|into the|You add|is full|won't fit|cannot|think better of mixing/i
-
-    if jar_res =~ /into your|into the|You add/i
-      target_jar[:contents] ||= plural_name
-      target_jar[:count] += 1
-      target_jar[:full] = true if jar_res =~ /It is full\.|\bis full\b/i || target_jar[:count] >= target_jar[:max]
-
-      unless return_jar_to_containers(target_jar, active_jar_containers)
-        echo "*** All configured jar containers are full! Holding jar ##{target_jar[:id]}. ***"
-        pause_script
-      end
-
-      jar_stored = true
-      break
-    elsif jar_res =~ /think better of mixing/i
-      incompatible_jars_by_item[item_name.downcase] << target_jar[:id]
-      if jar_res =~ /already contains (?:some |an |a )?([^,\.]+), so you think better/i
-        target_jar[:contents] = $1.strip.downcase
-      end
-      return_jar_to_containers(target_jar, active_jar_containers)
-    elsif jar_res =~ /is full|won't fit|cannot/i
-      target_jar[:full] = true
-      return_jar_to_containers(target_jar, active_jar_containers)
-    else
-      echo "*** Note: Unexpected response putting '#{item_name}' into jar ##{target_jar[:id]}: #{jar_res} ***"
-      incompatible_jars_by_item[item_name.downcase] << target_jar[:id]
-      return_jar_to_containers(target_jar, active_jar_containers)
-    end
-  end
-
-  if !jar_stored
-    unjarred_items << item_name
-    dothistimeout "put ##{item.id} in ##{reagent_bag_obj.id}", 3, /You put/i
-  end
-
-  waitrt?
+item_name   = item.name.to_s.strip
+plural_name = pluralize_reagent(item_name)
+pick_target = proc do
+# 1. Existing non-full 100ct skull jar already containing this item
+t = jar_inventory
+.select { |j| j[:is_skull] && !j[:full] && !incompatible_jars_by_item[item_name.downcase].include?(j[:id]) && matches_reagent?(j[:contents], item_name) }
+.max_by { |j| j[:count] }
+# 2. Existing fullest non-full 20ct jar already containing this item
+t ||= jar_inventory
+.select { |j| !j[:is_skull] && !j[:full] && !incompatible_jars_by_item[item_name.downcase].include?(j[:id]) && matches_reagent?(j[:contents], item_name) }
+.max_by { |j| j[:count] }
+# 3. Empty standard 20ct jar (reserve empty 100ct skull jars unless no 20ct empty jars remain)
+t ||= jar_inventory.find { |j| !j[:is_skull] && !j[:full] && j[:contents].nil? }
+# 4. Fallback empty 100ct skull jar only if zero empty 20ct jars exist
+t ||= jar_inventory.find { |j| j[:is_skull] && !j[:full] && j[:contents].nil? }
+t
 end
-
+if pick_target.call.nil?
+unjarred_items << item_name
+next
+end
+res = dothistimeout "get ##{item.id} from ##{bag_obj.id}", 3, /You remove|Get what?|Could not find/i
+next unless res =~ /You remove/i
+jar_stored = false
+loop do
+target_jar = pick_target.call
+break if target_jar.nil?
+unless get_jar_with_resync(target_jar, jar_inventory, active_jar_containers)
+target_jar[:full] = true
+next
+end
+clear
+jar_res = dothistimeout "put ##{item.id} in ##{target_jar[:id]}", 3, /into your|into the|You add|is full|won't fit|cannot|think better of mixing/i
+if jar_res =~ /into your|into the|You add/i
+target_jar[:contents] ||= plural_name
+target_jar[:count] += 1
+target_jar[:full] = true if jar_res =~ /It is full.|\bis full\b/i || target_jar[:count] >= target_jar[:max]
+unless return_jar_to_containers(target_jar, active_jar_containers)
+echo "*** All configured jar containers are full! Holding jar ##{target_jar[:id]}. ***"
+pause_script
+end
+jar_stored = true
+break
+elsif jar_res =~ /think better of mixing/i
+incompatible_jars_by_item[item_name.downcase] << target_jar[:id]
+if jar_res =~ /already contains (?:some |an |a )?([^,.]+), so you think better/i
+target_jar[:contents] = $1.strip.downcase
+end
+return_jar_to_containers(target_jar, active_jar_containers)
+elsif jar_res =~ /is full|won't fit|cannot/i
+target_jar[:full] = true
+return_jar_to_containers(target_jar, active_jar_containers)
+else
+incompatible_jars_by_item[item_name.downcase] << target_jar[:id]
+return_jar_to_containers(target_jar, active_jar_containers)
+end
+end
+if !jar_stored
+unjarred_items << item_name
+dothistimeout "put ##{item.id} in ##{bag_obj.id}", 3, /You put/i
+end
+waitrt?
+end
+end
 echo "=== Finished processing your gems and reagents! ==="
 print_summary(jar_inventory, unjarred_items)
