@@ -55,11 +55,17 @@
                                     Adds to what's already saved; offline players are kept
     *pwparse all                  - Queue all 10 professions for lookup, one per loop tick, in
                                     order, so the window stays responsive between them
+    *pwupdates                   - Toggle partial updates (only changed entries sent)
 
   Author: Phocosoen, ChatGPT
   Tags: wrayth, saga, frontend, mod, window, players, spam, filter, group, avalon, wizard, gtk3
-  Version: 2.20.0
+  Version: 2.23.0
   Recently changed:
+    v2.23.0 (2026-12-13) - Sends only the entries that changed instead of redrawing the whole window; *pwupdates turns it off.
+    v2.22.1 (2026-12-12) - GTK unstun/untrammel buttons now cast instead of sending ";e" to the game; an unreadable lichwindows.yaml is no longer overwritten (which erased the other window scripts' settings); *pwparse ignores other mono output and saves nothing on a timeout; *pw commands only trigger at the start of a line; GTK list puts the dead first.
+    v2.22.0 (2026-12-07) - READ text passes through unfiltered, keeping its empty lines between paragraphs.
+    v2.21.0 (2026-12-06) - Condenses the deaths and squelches the decay messages of the Crystalhall mawhound, behemoth, myling, alchemist and lamia.
+    v2.20.1 (2026-12-05) - Flare Filter no longer hides "*** ... ***" game announcements such as Nyessem denizen alerts.
     v2.20.0 (2026-10-27) - Filters the 2026 custom spell preps (seen and hidden-caster versions).
     v2.19.0 (2026-10-26) - Combat ALL now also hides stance changes, gear readying, sigil/buff upkeep and recovery messages.
     v2.18.0 (2026-10-15) - *pwparse roster is now shared by all characters (data/<game>/playerwindow_professions.yaml) and only ever adds players.
@@ -207,6 +213,125 @@
     - Added Wrayth-only filter button visibility control via *pwbuttons.
 =end
 
+require 'yaml'
+
+# Sends this panel's dialog the way the game updates its own vitals bars:
+# the whole dialog when its set of elements changes, otherwise only the
+# elements whose text changed, and nothing when nothing changed. A whole
+# redraw still goes out at least every FULL_SECONDS. With partial updates
+# off, every redraw is sent whole, as before. The on/off choice is kept per
+# script in data/panel_partial_updates.yaml.
+class PlayerWindowPusher
+  FULL_SECONDS = 60 unless const_defined?(:FULL_SECONDS, false)
+  TAG_RE = /<(?:label|link|progressBar|image|skin|cmdButton|radio|dropDownBox|upButton|downButton)\b[^>]*\/>/.freeze unless const_defined?(:TAG_RE, false)
+  SETTINGS_FILE = File.join(DATA_DIR, 'panel_partial_updates.yaml') unless const_defined?(:SETTINGS_FILE, false)
+
+  attr_reader :partial
+
+  def initialize(id, key)
+    @id = id
+    @key = key
+    @mutex = Mutex.new
+    @partial = self.class.saved_partial(key)
+    clear
+  end
+
+  def self.saved_partial(key)
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : nil
+    !(data.is_a?(Hash) && data[key] == false)
+  rescue StandardError
+    true
+  end
+
+  # The client's copy is gone (the dialog was opened or closed).
+  def reset!
+    @mutex.synchronize { clear }
+  end
+
+  def toggle!
+    @mutex.synchronize do
+      @partial = !@partial
+      clear
+    end
+    save
+    @partial
+  end
+
+  # Send +xml+, a whole <dialogData ... clear='t'> for this dialog, or
+  # only what changed since the last one sent.
+  def deliver(xml)
+    @mutex.synchronize do
+      out = compute(xml)
+      _respond(out) if out
+      out
+    end
+  end
+
+  # What to send for +xml+, or nil when the client already shows it.
+  def update(xml)
+    @mutex.synchronize { compute(xml) }
+  end
+
+  def compute(xml)
+    begin
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      fresh = @partial && now - @full_at < FULL_SECONDS
+      return nil if fresh && xml == @last
+
+      elements = @partial ? elements_of(xml) : nil
+      if fresh && elements && @elements && @elements.keys == elements.keys
+        changed = elements.reject { |id, tag| @elements[id] == tag }
+        @last = xml
+        @elements = elements
+        return changed.empty? ? nil : "<dialogData id='#{@id}'>#{changed.values.join}</dialogData>"
+      end
+
+      @last = xml
+      @elements = elements
+      @full_at = now
+      xml
+    end
+  end
+
+  # id => whole tag for each element, in order; nil (send it whole) if the
+  # dialog holds anything else, an element lacks an id, or an id repeats.
+  def elements_of(xml)
+    body = xml.to_s.strip
+    return nil unless body.start_with?("<dialogData id='#{@id}'") && body.end_with?('</dialogData>')
+
+    inner = body.sub(/\A<dialogData[^>]*>/, '').delete_suffix('</dialogData>')
+    return nil unless inner.gsub(TAG_RE, '').strip.empty?
+
+    out = {}
+    inner.scan(TAG_RE) do |tag|
+      id = tag[/\bid=['"]([^'"]*)['"]/, 1]
+      return nil if id.nil? || out.key?(id)
+
+      out[id] = tag
+    end
+    out
+  end
+
+  private
+
+  def clear
+    @last = nil
+    @elements = nil
+    @full_at = -FULL_SECONDS
+  end
+
+  def save
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : {}
+    data = {} unless data.is_a?(Hash)
+    data[@key] = @partial
+    File.write(SETTINGS_FILE, data.to_yaml)
+  rescue StandardError => e
+    respond "#{@key}: could not save the partial updates setting (#{e.message})"
+  end
+end
+
+$playerwindow_pusher = PlayerWindowPusher.new('PlayerWindow', 'playerwindow')
+
 no_kill_all
 
 require 'yaml'
@@ -335,19 +460,44 @@ module PlayerWindow
     File.join(base_dir, "lichwindows.yaml")
   end
 
+  LICHWINDOWS_PERMITTED_CLASSES = [Hash, Array, String, Integer, Float, TrueClass, FalseClass, NilClass].freeze
+
+  # The settings hash in lichwindows.yaml, or nil when it can't be read as one.
+  # The file is shared with the other window scripts, which rewrite it
+  # whenever they save, so a read can land mid-write and see a cut-off or
+  # empty file. Tries a second time before giving up; a file that is still
+  # empty then is really empty (blank_ok) and safe to treat as {}.
+  def read_window_settings_file(filename, blank_ok: false)
+    2.times do |attempt|
+      sleep 0.05 if attempt.positive?
+      raw = File.read(filename)
+      return {} if raw.strip.empty? && blank_ok && attempt.positive?
+
+      parsed = begin
+        YAML.safe_load(raw, permitted_classes: LICHWINDOWS_PERMITTED_CLASSES, aliases: false)
+      rescue StandardError
+        nil
+      end
+      return parsed if parsed.is_a?(Hash)
+    end
+    nil
+  rescue StandardError
+    nil
+  end
+
   def load_window_settings(name: Char.name)
     filename = window_settings_path(name: name)
     settings_hash = nil
 
     if File.exist?(filename) && name == Char.name
-      raw = File.read(filename)
-      parsed = YAML.safe_load(
-        raw,
-        permitted_classes: [Hash, Array, String, Integer, Float, TrueClass, FalseClass, NilClass],
-        aliases: false
-      )
-      settings_hash = parsed.is_a?(Hash) ? parsed : {}
-      settings_hash = deep_merge_hash(PW_DEFAULT_WINDOW_SETTINGS, settings_hash)
+      parsed = read_window_settings_file(filename, blank_ok: true)
+      unless parsed
+        # Defaults in memory only: writing them would erase every other
+        # window script's section of the shared file.
+        respond "Playerwindow: #{filename} could not be read. Using default settings; the file was left as it is."
+        parsed = {}
+      end
+      settings_hash = deep_merge_hash(PW_DEFAULT_WINDOW_SETTINGS, parsed)
     elsif !File.exist?(filename) && name != Char.name
       echo "Window settings: Attempt to load a profile (#{name}) that does not exist."
       settings_hash = nil
@@ -362,10 +512,8 @@ module PlayerWindow
 
     settings_hash
   rescue StandardError => e
-    echo "Window settings: Error loading settings (#{e.message}). Loading defaults..."
-    settings_hash = deep_merge_hash(PW_DEFAULT_WINDOW_SETTINGS, {})
-    File.write(filename, settings_hash.to_yaml) if name == Char.name
-    settings_hash
+    respond "Playerwindow: error loading window settings (#{e.message}). Using defaults; the file was left as it is."
+    deep_merge_hash(PW_DEFAULT_WINDOW_SETTINGS, {})
   end
 
   def save_window_settings(settings, name: Char.name)
@@ -373,13 +521,27 @@ module PlayerWindow
     File.write(filename, settings.to_yaml)
   end
 
-  def update_player_setting(key, value)
+  # Every write to lichwindows.yaml goes through here: one at a time, on a
+  # fresh read, and never over a file that can't be read (that would wipe
+  # the other window scripts' sections). The in-memory setting still
+  # applies when the save is skipped. Returns true when saved.
+  def update_player_settings(changes)
     SETTINGS_MUTEX.synchronize do
-      settings = load_window_settings
-      settings["playerwindow"] ||= {}
-      settings["playerwindow"][key] = value
+      filename = window_settings_path
+      settings = File.exist?(filename) ? read_window_settings_file(filename, blank_ok: true) : {}
+      unless settings
+        respond "Playerwindow: #{filename} could not be read, so this change was not saved. The file was left as it is."
+        return false
+      end
+      settings["playerwindow"] = {} unless settings["playerwindow"].is_a?(Hash)
+      settings["playerwindow"].merge!(changes)
       save_window_settings(settings)
+      true
     end
+  end
+
+  def update_player_setting(key, value)
+    update_player_settings(key => value)
   end
 
   # One profession roster shared by every character on this game instance
@@ -476,7 +638,7 @@ module PlayerWindow
   end
 
   def combat_death_line?(line)
-    PlayerWindow.fast(/collapses to the ground\, dead\.|succumbs to death\.|form goes still\.|surrendering to death\.|surrenders to death\.|life goes out of|as the power animating| collapses\, life|\, lifeless\.|animation departs?|collapses into a puddle|talons and feathers\.|many eyes close\.|death claims|ground\, still\.|goes still in death\.|ground\, unmoving\.|begins (?:to lose|losing) cohesion\.|at last going still\.|sags\, lifeless\,|becoming completely still\.|\, then goes still\.|the ground\, motionless\.|side and dies\.|and goes still\,|before expiring\.|dissolve from the bottom up\!|the life fading from|movement completely ceases\.|and collapses into the water\.|and into nothingness\!|a silhouette onto the ground beneath|collapses\, wings folding limply against|before collapsing\, lifeless\,|succumbs to death\, a|eyes go wide and surprised\.|explodes forth in a dazzling torrent\, searing the ground/i).match?(line.to_s)
+    PlayerWindow.fast(/collapses to the ground\, dead\.|succumbs to death\.|form goes still\.|surrendering to death\.|surrenders to death\.|life goes out of|as the power animating| collapses\, life|\, lifeless\.|animation departs?|collapses into a puddle|talons and feathers\.|many eyes close\.|death claims|ground\, still\.|goes still in death\.|ground\, unmoving\.|begins (?:to lose|losing) cohesion\.|at last going still\.|sags\, lifeless\,|becoming completely still\.|\, then goes still\.|the ground\, motionless\.|side and dies\.|and goes still\,|before expiring\.|dissolve from the bottom up\!|the life fading from|movement completely ceases\.|and collapses into the water\.|and into nothingness\!|a silhouette onto the ground beneath|collapses\, wings folding limply against|before collapsing\, lifeless\,|succumbs to death\, a|eyes go wide and surprised\.|explodes forth in a dazzling torrent\, searing the ground|belches a cloud of viridian cinders\, collapsing with a last wild spasm\.|slathering and gnashing\, until death stills|undulating madly before going pathetically still\.|features as death spasms rock/i).match?(line.to_s)
   end
 
   # Recognizes combat lines with lich-5's own Gemstone combat definitions --
@@ -716,7 +878,9 @@ module PlayerWindow
   # Ascension gemstone/dust finds share a flare's "** ... ! **" shape but must
   # never be filtered -- confirmed a 10/11 geode find on Kighte was swallowed
   # by the generic flare pattern.
-  NOT_A_FLARE = /A glint of light catches your eye, and you notice|scintillating mote of gemstone dust/.freeze
+  # "*** ... ***" banners are game announcements (Nyessem denizen alerts,
+  # library notices, raffle wins), not flares: flares use two asterisks.
+  NOT_A_FLARE = /A glint of light catches your eye, and you notice|scintillating mote of gemstone dust|\*\*\*[^*]*\*\*\*/.freeze
 
   # The dice math under an attack, cast or maneuver: AS/DS, UAF/UDF, CS/TD,
   # [SMR/SSR result: ...] and "1d100: N + Modifiers: N == N". Combat DMG hides
@@ -973,6 +1137,7 @@ end
 if Frontend.supports_room_window?
   # Open the players window using Wrayth's dynamic dialog.
   _respond("<closeDialog id='PlayerWindow'/><openDialog type='dynamic' id='PlayerWindow' title='Players' target='PlayerWindow' resident='true'><dialogData id='PlayerWindow'></dialogData></openDialog>")
+  $playerwindow_pusher.reset!
 end
 
 @pw_last_pcs = []
@@ -1003,7 +1168,7 @@ class PlayerWindowGtk
     settings = PlayerWindow.load_window_settings
     pw       = settings["playerwindow"] ||= {}
     pal_name = pw["palette"] || "White on Black"
-    colors   = PlayerWindow::PALETTES[pal_name]
+    colors   = PlayerWindow::PALETTES[pal_name] || PlayerWindow::PALETTES["White on Black"]
 
     css = <<~CSS
       /* window frame */
@@ -1115,7 +1280,7 @@ class PlayerWindowGtk
       PlayerWindow.filter_spam = btn.active?
       respond "Spam filtering #{PlayerWindow.filter_spam ? 'ENABLED' : 'DISABLED'}."
       PlayerWindow.update_player_setting("filter_spam", PlayerWindow.filter_spam)
-      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name })
+      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name }, PlayerWindow.group_display)
     end
     header.pack_start(spam_toggle)
 
@@ -1133,7 +1298,7 @@ class PlayerWindowGtk
       btn.label = PlayerWindow.flare_filter_label
       respond "Flare filtering is now #{PlayerWindow.flare_filter_mode.upcase}."
       PlayerWindow.update_player_setting("flare_filter_mode", PlayerWindow.flare_filter_mode)
-      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name })
+      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name }, PlayerWindow.group_display)
     end
     header.pack_start(flare_toggle)
 
@@ -1148,7 +1313,7 @@ class PlayerWindowGtk
       btn.label = PlayerWindow.combat_filter_label
       respond "Combat filtering is now #{PlayerWindow.combat_filter_mode.upcase}."
       PlayerWindow.update_player_setting("combat_filter_mode", PlayerWindow.combat_filter_mode)
-      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name })
+      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name }, PlayerWindow.group_display)
     end
     header.pack_start(combat_math_toggle)
 
@@ -1160,7 +1325,7 @@ class PlayerWindowGtk
       PlayerWindow.filter_animals = btn.active?
       respond "Animal filtering #{PlayerWindow.filter_animals ? 'ENABLED' : 'DISABLED'}."
       PlayerWindow.update_player_setting("filter_animals", PlayerWindow.filter_animals)
-      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name })
+      update_players(GameObj.pcs.reject { |pc| pc.name == Char.name }, PlayerWindow.group_display)
     end
     header.pack_start(animal_toggle)
 
@@ -1199,18 +1364,26 @@ class PlayerWindowGtk
 
     # now fill your popover
     listbox = Gtk::Box.new(:vertical, 0)
+    palette_buttons = {}
     PlayerWindow::PALETTES.each_key do |name|
       btn = Gtk::ToggleButton.new(label: name)
       btn.style_context.add_class("header-toggle")
       btn.style_context.add_class("palette-btn")
       btn.active = (name == pw["palette"])
       btn.signal_connect("clicked") do
-        settings = PlayerWindow.load_window_settings
-        settings["playerwindow"] ||= {}
-        settings["playerwindow"]["palette"] = name
-        PlayerWindow.save_window_settings(settings)
+        # Setting .active below emits "clicked" on the other buttons too.
+        next if @palette_syncing
+
+        begin
+          @palette_syncing = true
+          palette_buttons.each { |other_name, other| other.active = (other_name == name) }
+        ensure
+          @palette_syncing = false
+        end
+        PlayerWindow.update_player_setting("palette", name)
         reload_css
       end
+      palette_buttons[name] = btn
       listbox.add(btn)
     end
     popover.add(listbox)
@@ -1270,10 +1443,12 @@ class PlayerWindowGtk
       else
         x, y = @window.position
         w, h = @window.size
-        s = PlayerWindow.load_window_settings
-        s["playerwindow"] ||= {}
-        s["playerwindow"].merge!("x" => x, "y" => y, "width" => w, "height" => h)
-        PlayerWindow.save_window_settings(s)
+        geometry = { "x" => x, "y" => y, "width" => w, "height" => h }
+        # A drag fires this many times a second; only write when it changed.
+        unless geometry == @last_saved_geometry
+          @last_saved_geometry = geometry
+          PlayerWindow.update_player_settings(geometry)
+        end
       end
       false
     end
@@ -1290,6 +1465,12 @@ class PlayerWindowGtk
     # 3) Now install your destroy handler that only closes this window:
     @window.signal_connect("destroy") do
       @window = nil
+      # Each open adds a provider for the whole screen; take this one away
+      # so reopening the window (or restarting the script) doesn't stack them.
+      if @css_provider
+        Gtk::StyleContext.remove_provider_for_screen(Gdk::Screen.default, @css_provider)
+        @css_provider = nil
+      end
       # NO Gtk.main_quit here!
     end
 
@@ -1339,7 +1520,7 @@ class PlayerWindowGtk
         @flow.add(row)
       end
 
-      pcs.sort_by { |pc| PlayerWindow.extract_noun(pc).downcase }.each do |pc|
+      pcs.sort_by { |pc| [PlayerWindow.player_status_fix(pc.status) == "dead" ? 0 : 1, PlayerWindow.extract_noun(pc).downcase] }.each do |pc|
         noun   = PlayerWindow.extract_noun(pc)
         status = PlayerWindow.player_status_fix(pc.status)
         action_cmd = PlayerWindow.action_for_status(status, pc)
@@ -1461,7 +1642,8 @@ PW_PROFESSION_ICONS = {
 # documented and may vary by profession.
 def PlayerWindow.fetch_profession_roster(profession, timeout: 6)
   names = []
-  # :before -> :header -> :capturing -> :done. Was :before -> :capturing
+  # :before -> :header -> :capturing -> :done (or back to :before when the
+  # mono block's first line isn't a "...:" header). Was :before -> :capturing
   # on the first line matching /:\s*$/ -- ANY unrelated game line ending
   # in a colon arriving during the up-to-timeout wait (a label, another
   # player's broadcast, anything) falsely triggered capture mode, and the
@@ -1500,11 +1682,17 @@ def PlayerWindow.fetch_profession_roster(profession, timeout: 6)
       # -- wording varies by profession and isn't documented) is the
       # first non-blank line inside the mono block; skip it unconditionally
       # rather than matching its exact text, then start capturing.
+      # A mono block that isn't ours (another script's table, a report)
+      # starts with something other than a "...:" header: give it back and
+      # keep waiting, rather than saving its words as player names.
       if clean.strip.empty?
         nil
-      else
+      elsif clean.strip.end_with?(":")
         state = :capturing
         nil
+      else
+        state = :before
+        line
       end
     when :capturing
       if clean =~ /^Total:\s*\d+/i || line =~ /<output class=["']["']\s*\/>/i
@@ -1524,6 +1712,9 @@ def PlayerWindow.fetch_profession_roster(profession, timeout: 6)
 
   DownstreamHook.remove(hook_name)
   return :invalid if invalid
+  # Ran out of time before "Total:": the list may be cut short, so keep
+  # nothing rather than save part of it.
+  return :timeout unless state == :done
 
   names
 end
@@ -1814,7 +2005,7 @@ def PlayerWindow.push_players_to_window(pcs, group_display = nil)
   end
 
   output += "</dialogData>"
-  _respond(output) if Frontend.supports_room_window?
+  $playerwindow_pusher.deliver(output) if Frontend.supports_room_window?
 end
 
 # Set the column count (1-8), persist it, keep single_column in sync, and
@@ -1836,8 +2027,8 @@ upstream_hook_id = "#{Script.current.name}_upstream"
 downstream_hook_id = "#{Script.current.name}_downstream"
 
 upstream_proc = proc do |command|
-  case command.strip.downcase
-  when /\*filterspam/i
+  case command.strip.downcase.sub(/\A<c>/, '')
+  when /\A\*filterspam/i
     PlayerWindow.filter_spam = !PlayerWindow.filter_spam
     respond "Spam filtering is now #{PlayerWindow.filter_spam ? 'ENABLED' : 'DISABLED'}."
     PlayerWindow.update_player_setting("filter_spam", PlayerWindow.filter_spam)
@@ -1846,7 +2037,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*filteranimal(s)?/i
+  when /\A\*filteranimal(s)?/i
     PlayerWindow.filter_animals = !PlayerWindow.filter_animals
     respond "Animal filtering is now #{PlayerWindow.filter_animals ? 'ENABLED' : 'DISABLED'}."
     PlayerWindow.update_player_setting("filter_animals", PlayerWindow.filter_animals)
@@ -1855,7 +2046,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*(pwflare|filterflare(s)?)/i
+  when /\A\*(pwflare|filterflare(s)?)/i
     if PlayerWindow.flare_patterns.empty?
       respond "Flare filtering unavailable. flare_patterns.rb not loaded."
       next nil
@@ -1869,7 +2060,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*(pwcombat|filtercombat)/i
+  when /\A\*(pwcombat|filtercombat)/i
     PlayerWindow.cycle_combat_filter_mode!
     respond "Combat filtering is now #{PlayerWindow.combat_filter_mode.upcase}."
     PlayerWindow.update_player_setting("combat_filter_mode", PlayerWindow.combat_filter_mode)
@@ -1878,43 +2069,49 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*pwcol3\b/i
+  when /\A\*pwupdates\b/i
+    on = $playerwindow_pusher.toggle!
+    respond "Player window: partial updates #{on ? 'ON (only changed entries are sent)' : 'OFF (whole panel redrawn each time)'}"
+    PlayerWindow.push_players_to_window(GameObj.pcs.reject { |pc| pc.name == Char.name })
+    nil
+
+  when /\A\*pwcol3\b/i
     n = PlayerWindow.apply_column_setting(3)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol4\b/i
+  when /\A\*pwcol4\b/i
     n = PlayerWindow.apply_column_setting(4)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol5\b/i
+  when /\A\*pwcol5\b/i
     n = PlayerWindow.apply_column_setting(5)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol6\b/i
+  when /\A\*pwcol6\b/i
     n = PlayerWindow.apply_column_setting(6)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol7\b/i
+  when /\A\*pwcol7\b/i
     n = PlayerWindow.apply_column_setting(7)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol8\b/i
+  when /\A\*pwcol8\b/i
     n = PlayerWindow.apply_column_setting(8)
     respond "Column Layout: #{n} columns"
     nil
 
-  when /\*pwcol\b/i
+  when /\A\*pwcol\b/i
     # Classic single/double toggle (drops back to 1/2 even from 3/4).
     n = PlayerWindow.apply_column_setting(PlayerWindow.columns == 2 ? 1 : 2)
     respond "Column Layout: #{n == 1 ? 'Single' : 'Double'} (#{n} column#{n == 1 ? '' : 's'})"
     nil
 
-  when /\*pwstatus/i
+  when /\A\*pwstatus/i
     modes = PlayerWindow::SAGA_STATUS_MODES
     next_mode = modes[(modes.index(PlayerWindow.saga_status_mode).to_i + 1) % modes.size]
     PlayerWindow.saga_status_mode = next_mode
@@ -1931,7 +2128,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*pwprofession(?:\s+(.+))?/i
+  when /\A\*pwprofession(?:\s+(.+))?/i
     args = $1.to_s.strip
 
     if args.empty?
@@ -1974,7 +2171,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*pwparse\s*(\S+)?/i
+  when /\A\*pwparse\s*(\S+)?/i
     requested = $1.to_s.strip
     if requested.empty?
       respond "Usage: *pwparse <profession>|all -- profession is one of #{PlayerWindow::PROFESSION_NAMES.join(', ')}"
@@ -1992,7 +2189,7 @@ upstream_proc = proc do |command|
     end
     nil
 
-  when /\*pwmove/i
+  when /\A\*pwmove/i
     PlayerWindow.show_movement = !PlayerWindow.show_movement
     respond "Player movement filtering: #{PlayerWindow.show_movement ? 'ON' : 'OFF'}"
     PlayerWindow.update_player_setting("show_movement", PlayerWindow.show_movement)
@@ -2001,7 +2198,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*pwbuttons/i
+  when /\A\*pwbuttons/i
     PlayerWindow.show_filter_buttons = !PlayerWindow.show_filter_buttons
     respond "Playerwindow filter buttons: #{PlayerWindow.show_filter_buttons ? 'SHOWN' : 'HIDDEN'}"
     PlayerWindow.update_player_setting("show_filter_buttons", PlayerWindow.show_filter_buttons)
@@ -2010,7 +2207,7 @@ upstream_proc = proc do |command|
     PlayerWindow.push_players_to_window(pcs)
     nil
 
-  when /\*pwclaim/i
+  when /\A\*pwclaim/i
     PlayerWindow.show_claim_status = !PlayerWindow.show_claim_status
     respond "Playerwindow claim status: #{PlayerWindow.show_claim_status ? 'SHOWN' : 'HIDDEN'}"
     PlayerWindow.update_player_setting("show_claim_status", PlayerWindow.show_claim_status)
@@ -2022,15 +2219,11 @@ upstream_proc = proc do |command|
     end
     nil
 
-  when /\*pwgtk/i
+  when /\A\*pwgtk/i
     PlayerWindow.use_gtk_playerwindow = !PlayerWindow.use_gtk_playerwindow
     respond "GTK Playerwindow is now #{PlayerWindow.use_gtk_playerwindow ? 'ENABLED' : 'DISABLED'}."
 
-    # persist the new setting
-    settings = PlayerWindow.load_window_settings
-    settings["playerwindow"] ||= {}
-    settings["playerwindow"]["use_gtk_playerwindow"] = PlayerWindow.use_gtk_playerwindow
-    PlayerWindow.save_window_settings(settings)
+    PlayerWindow.update_player_setting("use_gtk_playerwindow", PlayerWindow.use_gtk_playerwindow)
 
     if PlayerWindow.use_gtk_playerwindow
       if PlayerWindow.gtk_available
@@ -2038,8 +2231,7 @@ upstream_proc = proc do |command|
         Thread.new { PlayerWindow.start_gtk_main_if_needed }
       else
         PlayerWindow.use_gtk_playerwindow = false
-        settings["playerwindow"]["use_gtk_playerwindow"] = false
-        PlayerWindow.save_window_settings(settings)
+        PlayerWindow.update_player_setting("use_gtk_playerwindow", false)
         respond "GTK unavailable. Install gtk3 gem to enable GTK Playerwindow."
       end
     else
@@ -2053,7 +2245,7 @@ upstream_proc = proc do |command|
 
     nil
 
-  when /\*pwgroup\b/i
+  when /\A\*pwgroup\b/i
     PlayerWindow.show_group_display = !PlayerWindow.show_group_display
     PlayerWindow.update_player_setting("show_group_display", PlayerWindow.show_group_display)
     respond "Playerwindow group display: #{PlayerWindow.show_group_display ? 'SHOWN' : 'HIDDEN'}"
@@ -2063,7 +2255,7 @@ upstream_proc = proc do |command|
     PlayerWindowGtk.update_players(pcs, PlayerWindow.group_display) if defined?(PlayerWindowGtk)
     nil
 
-  when /\*pwheaders\b/i
+  when /\A\*pwheaders\b/i
     PlayerWindow.show_headers = !PlayerWindow.show_headers
     PlayerWindow.update_player_setting("show_headers", PlayerWindow.show_headers)
     respond "Playerwindow PCs/Players header: #{PlayerWindow.show_headers ? 'SHOWN' : 'HIDDEN'}"
@@ -2073,7 +2265,7 @@ upstream_proc = proc do |command|
     PlayerWindowGtk.update_players(pcs, PlayerWindow.group_display) if defined?(PlayerWindowGtk)
     nil
 
-  when /\*pwdebug/i
+  when /\A\*pwdebug/i
     PlayerWindow.debug_filter_enabled = !PlayerWindow.debug_filter_enabled
     respond "Playerwindow filter debug is now #{PlayerWindow.debug_filter_enabled ? 'ON' : 'OFF'}."
     nil
@@ -2097,6 +2289,21 @@ end
 downstream_proc = proc { |line, _server_string|
   line = line.to_s # Ensure line is always a String.
   flare_hit = nil # flare_line? result, once it has been checked for this line
+
+  # READ: written text ("In the Common language, it reads:" and what follows)
+  # passes through untouched, empty lines included, until the next prompt.
+  # Its paragraph spacing is the empty lines the filters would otherwise drop.
+  if @pw_reading_since
+    if PlayerWindow.prompt_line?(line) || Time.now - @pw_reading_since > 5
+      @pw_reading_since = nil # the prompt itself goes on to the usual handling
+    else
+      next line
+    end
+  end
+  if line.gsub(/<[^>]*>/, '') =~ /\bit reads:\s*\z/
+    @pw_reading_since = Time.now
+    next line
+  end
 
   if PlayerWindow.prompt_line?(line)
     @pw_combat_block_active = false
@@ -2431,7 +2638,7 @@ downstream_proc = proc { |line, _server_string|
   end
 
   # Looting - Decay Message (raw XML-safe, snippet style)
-  if line =~ PlayerWindow.fast(/goes still in death|immense form decays away into a mound of|crumbles and decays away\.|sublimates rapidly into luminous mist that swiftly disperses into the air|seep into the ground and vanish|collapsing into a lightless sphere that erupts soundlessly\, bathing the area in momentary darkness|falls away to reveal only crumbling bones|quickly decays away|flesh crumbles to reveal the corpse of|Traceries of mold race to reclaim|Rivulets of golden light blush beneath the skin of|Shadows coil around the broken form of|body rots away\, leaving only a small stain on the ground|decays away, leaving behind little more than dust|finally stops twitching and decays away|body\, leaving little behind\.|corpse succumbs to rot|^Creeping decay races across|collapses into a pile of tangled wool and huge bones|remnants rapidly dissolving into the air\.|dissolve away\, leaving nothing behind\.|decays into compost\.|quickly scattering and dissolving out of sight\.|body crumbles until only a pile of rubble marks|then fades from view like a dissipating phantom|decays into a pile|bony form as fingers of rust race to consume|collapses into blanched powder and blows away\.|dance before drifting away\.|leaving little but brittle bones\.|breaking into fine black powder\.|yellowing bones and stinking effluvia\.|the remaining folds of skin\.|into shards of inert ice\.|ruined meat and patchy bristles\.|and soon nothing more than a grim| pile of reddish\-black grit\.|surrenders to decay\.|erupts into a cloud of dust\!|fades into nothingness\,|body crumbles|then fades from view like a dissipating phantom\.|decays into a pile|\, leaving nothing behind\.|leaves no corpse behind\.|body is engulfed by shimmers of luminous color|^Colors race over the still form of|exoskeleton cracks and dries\, collapsing in upon itself in places|naught but glittering black dust left to mark|sags inward\, the caustic fluids within (?:<[^>]*>)*(?:him|her|it)(?:<[^>]*>)* eating away at flesh and bone until only a grisly smudge remains|vast abdomen deflates\, oozing fluids as (?:<[^>]*>)*the (?:<[^>]*>)*ravager(?:<[^>]*>)* succumbs to rapid decay|the corpse of .+? is no longer where it was lying/i)
+  if line =~ PlayerWindow.fast(/goes still in death|immense form decays away into a mound of|crumbles and decays away\.|sublimates rapidly into luminous mist that swiftly disperses into the air|seep into the ground and vanish|collapsing into a lightless sphere that erupts soundlessly\, bathing the area in momentary darkness|falls away to reveal only crumbling bones|quickly decays away|flesh crumbles to reveal the corpse of|Traceries of mold race to reclaim|Rivulets of golden light blush beneath the skin of|Shadows coil around the broken form of|body rots away\, leaving only a small stain on the ground|decays away, leaving behind little more than dust|finally stops twitching and decays away|body\, leaving little behind\.|corpse succumbs to rot|^Creeping decay races across|collapses into a pile of tangled wool and huge bones|remnants rapidly dissolving into the air\.|dissolve away\, leaving nothing behind\.|decays into compost\.|quickly scattering and dissolving out of sight\.|body crumbles until only a pile of rubble marks|then fades from view like a dissipating phantom|decays into a pile|bony form as fingers of rust race to consume|collapses into blanched powder and blows away\.|dance before drifting away\.|leaving little but brittle bones\.|breaking into fine black powder\.|yellowing bones and stinking effluvia\.|the remaining folds of skin\.|into shards of inert ice\.|ruined meat and patchy bristles\.|and soon nothing more than a grim| pile of reddish\-black grit\.|surrenders to decay\.|erupts into a cloud of dust\!|fades into nothingness\,|body crumbles|then fades from view like a dissipating phantom\.|decays into a pile|\, leaving nothing behind\.|leaves no corpse behind\.|body is engulfed by shimmers of luminous color|^Colors race over the still form of|exoskeleton cracks and dries\, collapsing in upon itself in places|naught but glittering black dust left to mark|sags inward\, the caustic fluids within (?:<[^>]*>)*(?:him|her|it)(?:<[^>]*>)* eating away at flesh and bone until only a grisly smudge remains|vast abdomen deflates\, oozing fluids as (?:<[^>]*>)*the (?:<[^>]*>)*ravager(?:<[^>]*>)* succumbs to rapid decay|the corpse of .+? is no longer where it was lying|Scales flake to the ground in an iridescent cascade|leaving only glowing green cinders behind\.|flesh crumbles away until only bones remain\.|dissipating until .+? is no more\.|consumed in a cloud of corrosive yellow smoke\./i)
     PlayerWindow.debug_filter("Decay Message (loot)", line)
     next nil
   end
@@ -2623,9 +2830,9 @@ downstream_proc = proc { |line, _server_string|
     PlayerWindow.debug_filter("SCRIPTED ITEM (...)", line)
     next nil
   end
-	
-	# Arcariums
-	if line =~ /pulses a malevolent crimson before inexorably drawing a/ && line !~ /#{Regexp.escape(Char.name)}/
+
+  # Arcariums
+  if line =~ /pulses a malevolent crimson before inexorably drawing a/ && line !~ /#{Regexp.escape(Char.name)}/
     PlayerWindow.debug_filter("ARCARIUMS (...)", line)
     next nil
   end
@@ -2966,9 +3173,16 @@ loop do
     end
   end
 
-  if defined?(PlayerWindowGtk) && PlayerWindowGtk.pending_command
-    fput PlayerWindowGtk.pending_command
+  if defined?(PlayerWindowGtk) && (gtk_cmd = PlayerWindowGtk.pending_command)
     PlayerWindowGtk.pending_command = nil
+    # ";e ..." (cast 108/209, wave an oak wand) is a Lich command, not a game
+    # verb: fput would send it to the game as text. do_client runs it the way
+    # a Wrayth/Saga link click does.
+    if gtk_cmd.start_with?(";")
+      do_client(gtk_cmd.dup)
+    else
+      fput gtk_cmd
+    end
   end
 
   # Dequeues one profession per loop tick (rather than draining the whole
@@ -2979,6 +3193,8 @@ loop do
     roster = PlayerWindow.fetch_profession_roster(profession)
     if roster == :invalid
       respond "Playerwindow: the game rejected '#{profession}' as a profession."
+    elsif roster == :timeout
+      respond "Playerwindow: no complete #{profession} roster came back in time; nothing saved. Try *pwparse #{profession.downcase} again."
     else
       # Merge, never replace: WHO PROFESSION only lists who's online right
       # now, so wiping the profession first dropped everyone parsed earlier

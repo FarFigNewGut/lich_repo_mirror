@@ -18,31 +18,167 @@
     *exp tracked              - List visible rows.
     *exp unignore <field>     - Unhide a row.
     *exp unignore all         - Unhide all rows.
+    *exp updates              - Toggle partial updates (only changed entries sent).
     *exp width <N>            - Set the value column width.
 
   Author: Claude Code(Creator and Feature Additions), Codex(Bug Fixes and Review), RuseofFools (Very Little)
   Required: Lich >= 5.20.0
   Tags: saga, frontend, exp, lumnis, panel, efficiency, resource
-  Version: 1.23.0
+  Version: 1.25
 
   Recently changed:
-    1.23.0 (2026-08-25) 
+    v1.25 (2026-12-13)
+      - Sends only the entries that changed instead of redrawing the whole panel; *exp updates turns it off.
+    v1.24 (2026-12-11)
+      - Corrected live experience, ATP history, and bonus updates and improved Saga redraws and log backfill.
+    1.23.0 (2026-08-25)
       - Added the Resources section with generic profession-resource tracking and Voln Favor, enabled by default.
 =end
+
+require 'yaml'
+
+# Sends this panel's dialog the way the game updates its own vitals bars:
+# the whole dialog when its set of elements changes, otherwise only the
+# elements whose text changed, and nothing when nothing changed. A whole
+# redraw still goes out at least every FULL_SECONDS. With partial updates
+# off, every redraw is sent whole, as before. The on/off choice is kept per
+# script in data/panel_partial_updates.yaml.
+class ExpPanelPusher
+  FULL_SECONDS = 60 unless const_defined?(:FULL_SECONDS, false)
+  TAG_RE = /<(?:label|link|progressBar|image|skin|cmdButton|radio|dropDownBox|upButton|downButton)\b[^>]*\/>/.freeze unless const_defined?(:TAG_RE, false)
+  SETTINGS_FILE = File.join(DATA_DIR, 'panel_partial_updates.yaml') unless const_defined?(:SETTINGS_FILE, false)
+
+  attr_reader :partial
+
+  def initialize(id, key)
+    @id = id
+    @key = key
+    @mutex = Mutex.new
+    @partial = self.class.saved_partial(key)
+    clear
+  end
+
+  def self.saved_partial(key)
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : nil
+    !(data.is_a?(Hash) && data[key] == false)
+  rescue StandardError
+    true
+  end
+
+  # The client's copy is gone (the dialog was opened or closed).
+  def reset!
+    @mutex.synchronize { clear }
+  end
+
+  def toggle!
+    @mutex.synchronize do
+      @partial = !@partial
+      clear
+    end
+    save
+    @partial
+  end
+
+  # Send +xml+, a whole <dialogData ... clear='t'> for this dialog, or
+  # only what changed since the last one sent.
+  def deliver(xml)
+    @mutex.synchronize do
+      out = compute(xml)
+      _respond(out) if out
+      out
+    end
+  end
+
+  # What to send for +xml+, or nil when the client already shows it.
+  def update(xml)
+    @mutex.synchronize { compute(xml) }
+  end
+
+  def compute(xml)
+    begin
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      fresh = @partial && now - @full_at < FULL_SECONDS
+      return nil if fresh && xml == @last
+
+      elements = @partial ? elements_of(xml) : nil
+      if fresh && elements && @elements && @elements.keys == elements.keys
+        changed = elements.reject { |id, tag| @elements[id] == tag }
+        @last = xml
+        @elements = elements
+        return changed.empty? ? nil : "<dialogData id='#{@id}'>#{changed.values.join}</dialogData>"
+      end
+
+      @last = xml
+      @elements = elements
+      @full_at = now
+      xml
+    end
+  end
+
+  # id => whole tag for each element, in order; nil (send it whole) if the
+  # dialog holds anything else, an element lacks an id, or an id repeats.
+  def elements_of(xml)
+    body = xml.to_s.strip
+    return nil unless body.start_with?("<dialogData id='#{@id}'") && body.end_with?('</dialogData>')
+
+    inner = body.sub(/\A<dialogData[^>]*>/, '').delete_suffix('</dialogData>')
+    return nil unless inner.gsub(TAG_RE, '').strip.empty?
+
+    out = {}
+    inner.scan(TAG_RE) do |tag|
+      id = tag[/\bid=['"]([^'"]*)['"]/, 1]
+      return nil if id.nil? || out.key?(id)
+
+      out[id] = tag
+    end
+    out
+  end
+
+  private
+
+  def clear
+    @last = nil
+    @elements = nil
+    @full_at = -FULL_SECONDS
+  end
+
+  def save
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : {}
+    data = {} unless data.is_a?(Hash)
+    data[@key] = @partial
+    File.write(SETTINGS_FILE, data.to_yaml)
+  rescue StandardError => e
+    respond "#{@key}: could not save the partial updates setting (#{e.message})"
+  end
+end
+
+$exp_panel_pusher = ExpPanelPusher.new('ExpPanel', 'exp_sagapanel')
 
 no_kill_all
 
 require 'yaml'
+require 'tempfile'
 require 'tzinfo'
+require 'date'
+require 'zlib'
 
 module ExpPanel
   extend self
+  COMMAND_QUEUE = Queue.new
+  GAME_UPDATES = Queue.new
+  @lumnis_dirty = false
   include Lich::Common if defined?(Lich::Common)
 
   ROW_HEIGHT = 18
   LABEL_LEFT = 2
   LABEL_WIDTH = 134
-  VALUE_LEFT = 142
+  VALUE_LEFT = LABEL_LEFT + LABEL_WIDTH + 2
+  # Rows render as "Label<pad>| value" in a single label (see
+  # build_dialog). DIVIDER_WIDTH is added on top of value_width so a saved
+  # *exp width still gives the value text the same room it had before.
+  DIVIDER = "| ".freeze
+  DIVIDER_WIDTH = 24
+  NBSP = "&#160;".freeze
   # Same +2 gap-before-the-triangle convention as timers_sagapanel.lic's
   # REMOVE_LEFT (DURATION_LEFT + DURATION_WIDTH + 2), and now user-facing
   # the same way too -- *exp width <N> (mirrors *tm width <N>) sets
@@ -143,17 +279,13 @@ module ExpPanel
   # skipped too, regardless of whether it's individually ignored.
   SPACER_KEYS = (0...(SECTIONS.length - 1)).map { |i| "spacer_after_#{i}" }.freeze
 
-  # ATPs are earned at a fixed 1-per-50,000-Ascension-Exp rate (per the
-  # user), so "ATPs Earned This Week/Month/Year" is purely derived from
-  # the same Ascension Exp history bucket the Ascension Exp rows already
-  # read, not tracked separately.
+  # Count crossings of this lifetime AXP interval, including progress
+  # carried into the current period. Milestone ATPs do not change AXP.
   ASCENSION_EXP_PER_ATP = 50_000
+  EXP_PER_CAPPED_TP = 2_500
 
-  # Rolling exp/hour rate is computed off "today" (resets at the same 5 AM
-  # boundary uberbar_eo.lic uses for its own daily silver/bounty counters),
-  # not off total session time -- so the rate reacts to a play-style change
-  # (e.g. switching from hunting to crafting) within the hour instead of
-  # staying diluted by however long the panel has been open.
+  # Calendar counters roll over at 5 AM local time. The session rate and
+  # last-hour window have independent clocks.
   DAY_BOUNDARY_HOUR = 5
   # How far back exp_history/asc_history samples are kept -- a little past
   # 60 minutes so "last hour" always has a clean full window to sum.
@@ -182,7 +314,11 @@ module ExpPanel
   # timers_sagapanel.lic's REMOVE_LEFT = DURATION_LEFT + DURATION_WIDTH + 2
   # exactly, just as a method instead of a constant.
   def self.remove_left
-    VALUE_LEFT + value_width + 2
+    VALUE_LEFT + value_col_width + 2
+  end
+
+  def self.value_col_width
+    value_width + DIVIDER_WIDTH
   end
 
   def self.settings_path
@@ -206,17 +342,15 @@ module ExpPanel
 
   def self.load_settings
     filename = settings_path
-    settings_hash = if File.exist?(filename)
-                       begin
-                         YAML.safe_load(File.read(filename), permitted_classes: LICHWINDOWS_PERMITTED_CLASSES, aliases: false)
-                       rescue StandardError => e
-                         echo "Exp panel: Corrupt settings file detected (#{e.message}). Rebuilding defaults..."
-                         {}
-                       end
-                     else
-                       {}
-                     end
-    settings_hash = {} unless settings_hash.is_a?(Hash)
+    settings_hash = {}
+    if File.exist?(filename)
+      begin
+        settings_hash = YAML.safe_load(File.read(filename), permitted_classes: LICHWINDOWS_PERMITTED_CLASSES, aliases: false)
+      rescue StandardError => e
+        raise "Exp panel: settings could not be read (#{e.message})"
+      end
+    end
+    raise TypeError, "expected settings mapping" unless settings_hash.is_a?(Hash)
     settings_hash["exp"] = {} unless settings_hash["exp"].is_a?(Hash)
     allowed_keys = ROW_KEYS.map(&:to_s) + SPACER_KEYS
     settings_hash["exp"]["ignored"] = Array(settings_hash["exp"]["ignored"]).map(&:to_s).uniq & allowed_keys
@@ -228,8 +362,18 @@ module ExpPanel
     settings_hash
   end
 
+  def self.atomic_yaml_write(path, value)
+    Tempfile.create(["exp-panel-", ".tmp"], File.dirname(path)) do |file|
+      file.write(value.to_yaml)
+      file.close
+      File.rename(file.path, path)
+    end
+  end
+
   def self.save_settings(settings)
-    File.write(settings_path, settings.to_yaml)
+    latest = load_settings
+    latest["exp"] = settings.fetch("exp")
+    atomic_yaml_write(settings_path, latest)
   end
 
   # Fash'lo'nae's Tutelage has three real states, confirmed against live
@@ -259,30 +403,21 @@ module ExpPanel
     @data[:lumnis_stage_num] = nil
   end
 
-  # Lumnis Stage and Fash'lo'nae's Tutelage, persisted -- per the user,
-  # most players leave this panel running at all times, but it still gets
-  # restarted occasionally (Lich restart, reconnect), and both of these
-  # only ever update from an active *exp refresh/20-min poll, not
-  # passively, so without this a restart showed "Unknown (run *exp
-  # refresh)" for both until the next refresh happened to fire. Read back
-  # into @data at startup (see the bottom of this file) so the panel
-  # shows last-known values immediately instead of blanking out.
-  #
-  # fashlonae_since (a Time) is deliberately NOT persisted here, even
-  # though it's tracked in-memory -- it's no longer displayed anywhere
-  # (the "Active (Xh Ym)" duration was removed per the user), and
-  # lichwindows.yaml is a file SHARED with other scripts (creaturewindow/
-  # rafflewindow/languagewindow/speechpopup, at least) that load it with
-  # a strict YAML.safe_load permitting only Hash/Array/String/Integer/
-  # Float/TrueClass/FalseClass/NilClass -- no Time. Writing a Time
-  # anywhere in this shared file made every one of THEIR loaders treat
-  # the whole file as corrupt and overwrite it with empty defaults,
-  # silently wiping out everyone else's saved settings, not just this
-  # script's own. Real bug, confirmed from a live "Corrupt settings file
-  # detected (Tried to load unspecified class: Time)" report. Every other
-  # value this writes is a plain primitive (String/Integer/Boolean/Array)
-  # and stays that way.
+  # Persist last-known bonus states as plain YAML values for the other panels.
   def self.save_lumnis_state!
+    @lumnis_dirty = true
+  end
+
+  def self.flush_lumnis_state!
+    return unless @lumnis_dirty
+    @lumnis_dirty = false
+    persist_lumnis_state!
+  rescue StandardError
+    @lumnis_dirty = true
+    raise
+  end
+
+  def self.persist_lumnis_state!
     settings = load_settings
     settings["exp"]["lumnis_stage"] = @data[:lumnis_stage]
     settings["exp"]["lumnis_stage_num"] = @data[:lumnis_stage_num]
@@ -373,8 +508,11 @@ module ExpPanel
   def self.save_history!
     return unless history_dirty
 
-    File.write(history_path, history.to_yaml)
     self.history_dirty = false
+    atomic_yaml_write(history_path, history)
+  rescue StandardError
+    self.history_dirty = true
+    raise
   end
 
   # Restores today's in-memory counters from whatever was already
@@ -387,26 +525,22 @@ module ExpPanel
   # naturally refills over the next hour, matching uberbar_eo.lic's own
   # AVG/Hr, which also just starts over at 0 on every script restart.
   def self.restore_today_from_history!
-    entry = history["daily"][day_key(Time.now)]
-    return unless entry
-
-    @data[:today_exp_gained] = entry["field"].to_i
+    entry = history["daily"][@data[:today_key]] || {}
+    # Older versions recorded lifetime gains separately from the progress-
+    # bar estimate. The lifetime total also repairs today's restored count.
+    @data[:today_exp_gained] = entry.fetch("exp", entry["field"]).to_i
     @data[:today_asc_gained] = entry["asc"].to_i
+    @data[:best_pulse_gain] = entry["best_pulse"]
   end
 
   # Three independent components per bucket entry, tracked in parallel
   # rather than one combined total:
-  #   "field" -- Field Exp gained (bounded meter, drives Daily Grind's
-  #              Today/Avg/Last Hour/Pulse/Best Pulse -- see
-  #              record_exp_sample). Not shown anywhere in Exp History.
-  #   "exp"   -- lifetime Experience gained (the "Experience:" counter --
-  #              see record_lifetime_exp_sample!). Drives Experience This
-  #              Week/Month/Year.
-  #   "asc"   -- lifetime Ascension Exp gained. Drives both Ascension Exp
-  #              This Week/Month/Year AND ATPs Earned This Week/Month/Year
-  #              (ASCENSION_EXP_PER_ATP) -- the same number, no separate
-  #              ATP tracking needed since the conversion rate is fixed.
-  def self.record_history_gain!(at:, field: 0, exp: 0, asc: 0)
+  #   "field" -- Standard experience gained while the panel was running.
+  #              The legacy key name is kept for saved Daily Grind totals.
+  #   "exp"   -- lifetime standard experience gained, used by the period rows.
+  #   "asc"   -- lifetime Ascension Exp gained. "atp" records observed AXP
+  #              threshold crossings for the portion covered by "asc_with_atp".
+  def self.record_history_gain!(at:, field: 0, exp: 0, asc: 0, atp: nil, pulse: nil)
     return if field <= 0 && exp <= 0 && asc <= 0
 
     {
@@ -419,6 +553,11 @@ module ExpPanel
       entry["field"] = entry["field"].to_i + field
       entry["exp"] = entry["exp"].to_i + exp
       entry["asc"] = entry["asc"].to_i + asc
+      unless atp.nil?
+        entry["atp"] = entry["atp"].to_i + atp
+        entry["asc_with_atp"] = entry["asc_with_atp"].to_i + asc
+      end
+      entry["best_pulse"] = [entry["best_pulse"].to_i, pulse].max if pulse && bucket == "daily"
     end
     self.history_dirty = true
   end
@@ -443,6 +582,16 @@ module ExpPanel
     history_bucket_component(bucket, key, component)
   end
 
+  def self.history_atp_value(period)
+    bucket, key = period_bucket_key(period)
+    entry = history[bucket][key]
+    return "--" unless entry
+
+    legacy = [entry["asc"].to_i - entry["asc_with_atp"].to_i, 0].max
+    points = entry["atp"].to_i + legacy.div(ASCENSION_EXP_PER_ATP)
+    legacy.positive? ? "~#{commas(points)}" : commas(points)
+  end
+
   # Maps a :hist_exp_week/:hist_asc_month/:hist_atp_year-style row key to
   # the :week/:month/:year period_bucket_key expects, off the row key's
   # own trailing word rather than a separate lookup table.
@@ -450,32 +599,12 @@ module ExpPanel
     row_key.to_s.split("_").last.to_sym
   end
 
-  # Backfills week/month/year (and past days) from this character's own
-  # plain-text session logs (LOG_DIR/<Game>-<CharName>/**/*.log) by
-  # scanning the same three lines the user pasted from a real "experience"
-  # report -- "Experience:", "Ascension Exp:", and "Total Exp:" -- rather
-  # than Field Exp. Field Exp is right for live pulse tracking (Daily
-  # Grind) but wrong for long-term history: it's a bounded, self-draining
-  # meter, not a record of lifetime progress. Experience/Ascension Exp are
-  # the actual lifetime counters, and Total Exp is documented (and
-  # confirmed against the user's own pasted numbers: 38,595,415 +
-  # 16,981,703 = 55,577,118) to equal their exact sum, which this uses as
-  # a cross-check -- see import_one_log_file. This only reads the .log
-  # files that already exist on disk -- it never re-plays anything through
-  # the game or the live DownstreamHook pipeline.
-  #
-  # Caveats, by design:
-  #  - Day-level granularity only (each gain is bucketed under the
-  #    calendar date in its filename, not the individual in-file
-  #    timestamp) -- fine for week/month/year totals, not meant to
-  #    reconstruct an hour-by-hour history.
-  #  - The single most-recently-modified log file is always skipped, on
-  #    the assumption it's today's still-open session -- that one is
-  #    already covered by live tracking, and importing it too would
-  #    double-count today's numbers.
-  #  - Idempotent/incremental: each file's mtime+size is fingerprinted in
-  #    history["processed_log_files"] once imported, so re-running this
-  #    later only picks up files that are new or have grown since.
+  # Backfill historical experience from complete reports in plain or gzip
+  # logs. Lifetime ranges deduplicate overlapping files, and dates follow
+  # the log filenames. A parser revision makes older fingerprints eligible
+  # for another scan while preserving their previously credited ranges.
+  LOG_REPORT_FORMAT = 1
+
   def self.log_dir_for_character
     File.join(LOG_DIR, "#{XMLData.game}-#{Char.name}")
   end
@@ -484,87 +613,125 @@ module ExpPanel
     dir = log_dir_for_character
     return { total: 0, imported: 0, gained: 0 } unless Dir.exist?(dir)
 
-    files = Dir.glob(File.join(dir, "**", "*.log")).sort_by { |f| File.mtime(f) }
-    files.pop # skip the most recently modified file -- presumed still-open today's session
-
+    today = day_key(Time.now)
+    files = Dir.glob(File.join(dir, "**", "*.{log,log.gz}")).sort.group_by { |path| path.delete_suffix(".gz") }
     processed = history["processed_log_files"]
+    prior = processed.values.select { |value| value.is_a?(Hash) && value["applied"] }
+    exp_ranges = merge_ranges(prior.flat_map { |value| Array(value["exp_ranges"]) })
+    asc_ranges = merge_ranges(prior.flat_map { |value| Array(value["asc_ranges"]) })
+    imported_dates = prior.to_h { |value| [value["date"], true] }
     imported = 0
     total_gained = 0
 
-    files.each do |path|
-      fingerprint = "#{File.mtime(path).to_i}:#{File.size(path)}"
-      next if processed[path] == fingerprint
-
+    files.each do |key, versions|
+      path = versions.first # Prefer the plain file when both copies exist.
       file_date = File.basename(path)[/\A(\d{4}-\d{2}-\d{2})/, 1]
-      next unless file_date
+      next unless file_date && file_date < today
+      next if defined?(GameLogger) && GameLogger.respond_to?(:log_path_open?) && GameLogger.log_path_open?(path)
+      if processed[key].is_a?(String)
+        echo "Exp Panel: preserving legacy import #{File.basename(path)}; its contribution has no counter range."
+        next
+      end
 
-      total_gained += import_one_log_file(path, file_date)
-      processed[path] = fingerprint
-      imported += 1
+      begin
+        fingerprint = "#{File.mtime(path).to_r}:#{File.size(path)}#{'.gz' if path.end_with?('.gz')}"
+        previous = processed[key].is_a?(Hash) ? processed[key] : {}
+        next if previous["fingerprint"] == fingerprint && previous["report_format"] == LOG_REPORT_FORMAT
+
+        existing = history["daily"][file_date]
+        if existing && !imported_dates.key?(file_date) && (existing["exp"].to_i.positive? || existing["asc"].to_i.positive?)
+          echo "Exp Panel: skipped #{File.basename(path)} because its date overlaps unattributed history."
+          next
+        end
+
+        contribution = import_one_log_file(path)
+        combined_exp = merge_ranges(exp_ranges + contribution[:exp_ranges])
+        combined_asc = merge_ranges(asc_ranges + contribution[:asc_ranges])
+        exp = interval_count(combined_exp) - interval_count(exp_ranges)
+        asc = interval_count(combined_asc) - interval_count(asc_ranges)
+        atp = interval_count(combined_asc, ASCENSION_EXP_PER_ATP) - interval_count(asc_ranges, ASCENSION_EXP_PER_ATP)
+        if contribution[:has_report]
+          record_history_gain_for_date!(file_date, exp: exp, asc: asc, atp: atp)
+          imported_dates[file_date] = true
+          imported += 1
+        end
+
+        processed[key] = { "fingerprint" => fingerprint, "date" => file_date, "report_format" => LOG_REPORT_FORMAT,
+                           "exp_ranges" => merge_ranges(Array(previous["exp_ranges"]) + contribution[:exp_ranges]),
+                           "asc_ranges" => merge_ranges(Array(previous["asc_ranges"]) + contribution[:asc_ranges]),
+                           "applied" => contribution[:has_report] || previous["applied"] == true }
+        exp_ranges = combined_exp
+        asc_ranges = combined_asc
+        total_gained += exp + asc
+        self.history_dirty = true
+      rescue StandardError => e
+        echo "Exp Panel: log import failed for #{File.basename(path)} (#{e.class})."
+      end
     end
 
-    self.history_dirty = true if imported > 0
     { total: files.size, imported: imported, gained: total_gained }
   end
 
-  # Experience/Ascension Exp/Total Exp always print together as one
-  # 3-line block in a real "experience" report, so gains are accumulated
-  # as "pending" since the last Total Exp line, then only committed to
-  # history once that same block's Total Exp line confirms
-  # pending_exp + pending_asc == its own observed gain -- a mismatch means
-  # a snapshot was missed (e.g. split across a session/log boundary) and
-  # that batch is discarded rather than risk recording a wrong number.
-  def self.import_one_log_file(path, file_date)
-    content = File.read(path, encoding: "UTF-8", invalid: :replace, undef: :replace)
-    prev_exp = nil
-    prev_asc = nil
-    prev_total = nil
-    pending_exp = 0
-    pending_asc = 0
-    gained = 0
-
-    content.each_line do |line|
-      if line =~ /Experience:\s*([\d,]+)/
-        val = Regexp.last_match(1).delete(",").to_i
-        pending_exp += (val - prev_exp) if prev_exp && val > prev_exp
-        prev_exp = val
+  def self.merge_ranges(ranges)
+    ranges.sort.each_with_object([]) do |(first, last), merged|
+      if merged.last && first <= merged.last[1]
+        merged.last[1] = [last, merged.last[1]].max
+      else
+        merged << [first, last]
       end
-
-      if line =~ /Ascension Exp:\s*([\d,]+)/
-        val = Regexp.last_match(1).delete(",").to_i
-        pending_asc += (val - prev_asc) if prev_asc && val > prev_asc
-        prev_asc = val
-      end
-
-      next unless line =~ /Total Exp:\s*([\d,]+)/
-
-      val = Regexp.last_match(1).delete(",").to_i
-      if prev_total && val > prev_total && (val - prev_total) == (pending_exp + pending_asc)
-        if pending_exp > 0 || pending_asc > 0
-          record_history_gain_for_date!(file_date, exp: pending_exp, asc: pending_asc)
-          gained += pending_exp + pending_asc
-        end
-      end
-      prev_total = val
-      pending_exp = 0
-      pending_asc = 0
     end
-
-    gained
-  rescue StandardError
-    0
   end
 
-  # date_string is "YYYY-MM-DD" from a log filename, with no time-of-day
-  # to anchor to -- pinned to noon so it's nowhere near the 5 AM boundary
-  # day_key/week_key/month_key/year_key adjust around, regardless of what
-  # the DAY_BOUNDARY_HOUR constant happens to be.
-  def self.record_history_gain_for_date!(date_string, exp: 0, asc: 0)
-    year, month, day = date_string.split("-").map(&:to_i)
-    at = Time.new(year, month, day, 12, 0, 0)
-    record_history_gain!(exp: exp, asc: asc, at: at)
-  rescue ArgumentError
-    nil
+  def self.interval_count(merged_ranges, step = 1)
+    merged_ranges.sum { |first, last| last.div(step) - first.div(step) }
+  end
+
+  # log.lic appends ": " to the rendered strftime format. Match that
+  # separator alongside the report columns so any timestamp format can work.
+  LOG_REPORT_PREFIX = /\A(?:.*?: )?\s*/.freeze
+  LOG_EXP_LINE = /#{LOG_REPORT_PREFIX}Experience:\s*([\d,]+)\s+Field Exp:\s*[\d,]+\s*\/\s*[\d,]+\s*\z/.freeze
+  LOG_ASC_LINE = /#{LOG_REPORT_PREFIX}Ascension Exp:\s*([\d,]+)(?:\s+Recent Deaths:\s*[\d,]+)?\s*\z/.freeze
+  LOG_TOTAL_LINE = /#{LOG_REPORT_PREFIX}Total Exp:\s*([\d,]+)(?:\s+Death's Sting:\s*[^"\r\n]+)?\s*\z/.freeze
+
+  def self.import_one_log_file(path)
+    exp_ranges = []
+    asc_ranges = []
+    previous = nil
+    exp = asc = nil
+    read = proc do |io|
+      io.each_line do |raw|
+        line = raw.force_encoding(Encoding::UTF_8).scrub
+        case line
+        when LOG_EXP_LINE
+          exp = numeric_value(Regexp.last_match(1))
+          asc = nil
+        when LOG_ASC_LINE
+          asc = numeric_value(Regexp.last_match(1)) if exp
+        when LOG_TOTAL_LINE
+          total = numeric_value(Regexp.last_match(1))
+          if exp && asc && exp + asc == total
+            if previous && exp >= previous[0] && asc >= previous[1]
+              exp_ranges << [previous[0], exp] if exp > previous[0]
+              asc_ranges << [previous[1], asc] if asc > previous[1]
+            end
+            previous = [exp, asc]
+          end
+          exp = asc = nil
+        end
+      end
+    end
+    if path.end_with?(".gz")
+      Zlib::GzipReader.open(path, &read)
+    else
+      File.open(path, "rb", &read)
+    end
+    { exp_ranges: merge_ranges(exp_ranges), asc_ranges: merge_ranges(asc_ranges), has_report: !previous.nil? }
+  end
+
+  def self.record_history_gain_for_date!(date_string, exp: 0, asc: 0, atp: nil)
+    date = Date.iso8601(date_string)
+    at = Time.local(date.year, date.month, date.day, 12)
+    record_history_gain!(exp: exp, asc: asc, atp: atp, at: at)
   end
 
   def self.add_ignored!(key)
@@ -617,7 +784,7 @@ module ExpPanel
   end
 
   def self.commas(n)
-    n.nil? ? "--" : n.with_commas
+    n.nil? ? "-" : n.with_commas
   end
 
   # 5 AM-boundary-adjusted timestamp -- everything that buckets by
@@ -625,27 +792,28 @@ module ExpPanel
   # from this same adjusted time, so a 2 AM gain consistently counts
   # toward the previous calendar day/week/month/year across all of them,
   # not just "today".
-  def self.adjusted_time(time)
-    time.hour < DAY_BOUNDARY_HOUR ? time - 86400 : time
+  def self.adjusted_date(time)
+    date = time.to_date
+    time.hour < DAY_BOUNDARY_HOUR ? date - 1 : date
   end
 
   def self.day_key(time)
-    adjusted_time(time).strftime("%Y-%m-%d")
+    adjusted_date(time).iso8601
   end
 
   # ISO year-week (%G/%V), not %Y/%U -- avoids the late-December/
   # early-January edge case where a plain %Y-%U week number can roll over
   # a week early or late relative to the actual ISO week boundary.
   def self.week_key(time)
-    adjusted_time(time).strftime("%G-W%V")
+    adjusted_date(time).strftime("%G-W%V")
   end
 
   def self.month_key(time)
-    adjusted_time(time).strftime("%Y-%m")
+    adjusted_date(time).strftime("%Y-%m")
   end
 
   def self.year_key(time)
-    adjusted_time(time).strftime("%Y")
+    adjusted_date(time).strftime("%Y")
   end
 
   def self.reset_today_if_new_day!(now)
@@ -653,12 +821,12 @@ module ExpPanel
     return if @data[:today_key] == key
 
     @data[:today_key] = key
-    @data[:today_exp_gained] = 0
-    @data[:today_asc_gained] = 0
+    restore_today_from_history!
+    @data[:last_pulse_gain] = nil
   end
 
-  def self.trim_history!
-    cutoff = Time.now - HISTORY_KEEP_SECONDS
+  def self.trim_history!(now = Time.now)
+    cutoff = now - HISTORY_KEEP_SECONDS
     @exp_history.reject! { |t, _| t < cutoff }
     @asc_history.reject! { |t, _| t < cutoff }
   end
@@ -685,137 +853,96 @@ module ExpPanel
   end
 
   def self.avg_exp_per_hour
-    return 0 unless @data[:session_exp_gained]
-
-    (@data[:session_exp_gained] / elapsed_hours_session).to_i
+    @data[:session_exp_gained].to_i / elapsed_hours_session
   end
 
   def self.avg_asc_per_hour
-    return 0 unless @data[:session_asc_gained]
-
-    (@data[:session_asc_gained] / elapsed_hours_session).to_i
+    @data[:session_asc_gained].to_i / elapsed_hours_session
   end
 
   def self.eta_string(remaining, rate_per_hour)
     return "--" if remaining.nil? || rate_per_hour.nil? || rate_per_hour <= 0
 
-    total_minutes = ((remaining.to_f / rate_per_hour) * 60).round
+    total_minutes = ((remaining.to_f / rate_per_hour) * 60).ceil
     hours, minutes = total_minutes.divmod(60)
     hours > 0 ? "~#{hours}h #{minutes}m" : "~#{minutes}m"
   end
 
-  # Whatever a TP costs -- the fixed width of one training-point cycle,
-  # not a per-character value. uberbar_eo.lic hardcodes this same 2499
-  # (calculate_experience_values/check_experience_changes) as a sanity
-  # ceiling on a single reading-to-reading gain once capped.
-  CAPPED_CYCLE_MAX_GAIN = 2499
+  # Both sources report the same lifetime counters. A capped progress
+  # bar is itself lifetime EXP, and an uncapped bar is distance to level.
+  # The field buffer and training-point distance are display values only.
+  def self.apply_exp_sample!(sample, at: Time.now, track_pulse: false)
+    exp = sample[:experience]
+    asc = sample[:ascension_exp]
+    old_exp = @data[:experience]
+    old_asc = @data[:ascension_exp]
+    # A delayed command report can arrive behind a newer live frame.
+    return false if (exp && old_exp && exp < old_exp) || (asc && old_asc && asc < old_asc)
 
-  def self.character_capped?
-    return false unless defined?(Lich::Gemstone::Stats)
-
-    Lich::Gemstone::Stats.level.to_i >= 100
-  rescue StandardError
-    false
-  end
-
-  # XMLData.next_level_text/next_level_value are Lich-core globals, kept
-  # live by Lich's own XML parser off the native <progressBar
-  # id='nextLvlPB'> tag (part of the same <dialogData id='expr'> widget
-  # Field Exp/Ascension Exp come from) -- no hook of ours needed, just
-  # read it fresh whenever record_exp_sample runs. This is
-  # uberbar_eo.lic's own pulse source (calculate_experience_values), used
-  # here instead of Field Exp for the exact reason the user flagged: an
-  # instant-absorb exp source (a quintuple brooch, turning in a guild
-  # bounty) grants exp immediately rather than through the normal
-  # gradual Field Exp fill, and Field Exp's own progressBar tag isn't
-  # reliably pushed for those -- next_level_text is, since Lich's core
-  # parser already depends on catching every change to it (see the
-  # Gift.pulse hook in lib/common/xmlparser.rb, fired on every text
-  # change). Once capped, this value is documented by uberbar_eo.lic to
-  # cycle every 2500 points (one TP); calculate_experience_values reads
-  # it as "N experience" either way, capped or not.
-  def self.xp_progress_value
-    text = XMLData.next_level_text.to_s
-    return nil unless text =~ /( experience| until next level)/
-
-    text.delete(' experience').delete(' until next level').to_i
-  end
-
-  # Diff-based pulse/today/session tracking off the shared
-  # prev_xp_progress/prev_asc state -- called both from the passive
-  # expr-dialog observer (fine-grained, real per-pulse deltas) and from
-  # the active *exp refresh poll (coarse, but harmless since it diffs off
-  # whatever prev_xp_progress already is rather than accumulating
-  # independently -- if the passive hook kept up, the active poll's delta
-  # is just ~0). track_pulse is false for the active-poll call site so a
-  # 20-minute gap between polls never gets misattributed as a single
-  # pulse for Exp/Pulse or Best Pulse.
-  #
-  # Per the user: this diffs the CURRENT reading against the PREVIOUS
-  # reading directly (uberbar_eo.lic's own "old - current, abs, clamp"
-  # approach) -- it does NOT compare against any maximum-capacity value
-  # the way the earlier Field-Exp-based version of this method did
-  # (field_gain rejected if bigger than field_exp_max). That per-character
-  # "maximum" comparison was the wrong idea; the only sanity check that
-  # belongs here is CAPPED_CYCLE_MAX_GAIN, a fixed width tied to the game
-  # mechanic itself (a TP costs 2500), not anything that varies per
-  # character or drifts over time.
-  def self.record_exp_sample(new_asc, track_pulse:)
-    now = Time.now
-    reset_today_if_new_day!(now)
-
-    current_xp = xp_progress_value
-    old_xp = @data[:prev_xp_progress]
-    old_asc = @data[:prev_asc]
-
-    field_gain = 0
-    if current_xp && old_xp
-      diff = old_xp - current_xp
-      diff = -diff if diff.negative?
-      diff = 0 if character_capped? && diff > CAPPED_CYCLE_MAX_GAIN
-      field_gain = diff
+    reset_today_if_new_day!(at)
+    @data.merge!(sample)
+    if @data[:experience] && @data[:ascension_exp]
+      @data[:total_exp] = @data[:experience] + @data[:ascension_exp]
     end
-    asc_gain = (new_asc && old_asc && new_asc > old_asc) ? (new_asc - old_asc) : 0
+    @data[:last_updated] = at
 
-    if field_gain > 0
-      @data[:today_exp_gained] = (@data[:today_exp_gained] || 0) + field_gain
-      @data[:session_exp_gained] = (@data[:session_exp_gained] || 0) + field_gain
-      @exp_history << [now, field_gain]
+    exp_gain = exp && old_exp ? exp - old_exp : 0
+    asc_gain = asc && old_asc ? asc - old_asc : 0
+    total_gain = exp_gain + asc_gain
+    return true unless total_gain.positive?
+
+    if exp_gain.positive?
+      @data[:today_exp_gained] += exp_gain
+      @data[:session_exp_gained] = @data[:session_exp_gained].to_i + exp_gain
+      @exp_history << [at, exp_gain]
+    end
+    if asc_gain.positive?
+      @data[:today_asc_gained] += asc_gain
+      @data[:session_asc_gained] = @data[:session_asc_gained].to_i + asc_gain
+      @asc_history << [at, asc_gain]
     end
 
-    if asc_gain > 0
-      @data[:today_asc_gained] = (@data[:today_asc_gained] || 0) + asc_gain
-      @data[:session_asc_gained] = (@data[:session_asc_gained] || 0) + asc_gain
-      @asc_history << [now, asc_gain]
+    atp = 0
+    if asc_gain.positive?
+      anchor, distance = @data[:atp_reference]
+      offset = anchor && distance.to_i.positive? ? (anchor + distance) % ASCENSION_EXP_PER_ATP : 0
+      atp = (asc - offset).div(ASCENSION_EXP_PER_ATP) - (old_asc - offset).div(ASCENSION_EXP_PER_ATP)
     end
-
-    total_gain = field_gain + asc_gain
-    if total_gain > 0
-      record_history_gain!(field: field_gain, asc: asc_gain, at: now)
-      if track_pulse
-        @data[:last_pulse_gain] = total_gain
-        @data[:best_pulse_gain] = [total_gain, @data[:best_pulse_gain] || 0].max
-      end
+    pulse = total_gain if track_pulse
+    if pulse
+      @data[:last_pulse_gain] = pulse
+      @data[:best_pulse_gain] = [pulse, @data[:best_pulse_gain].to_i].max
     end
-
-    @data[:prev_xp_progress] = current_xp if current_xp
-    @data[:prev_asc] = new_asc if new_asc
-
+    record_history_gain!(field: exp_gain, exp: exp_gain, asc: asc_gain, atp: atp, pulse: pulse, at: at)
     trim_history!
+    true
   end
 
-  # Separate from record_exp_sample -- feeds ONLY the persisted "exp"
-  # history bucket (Experience This Week/Month/Year), never Daily Grind's
-  # in-memory today/last-hour/pulse counters, which stay deliberately
-  # Field-Exp-based. Called from both the passive expr-dialog observer and
-  # the active *exp refresh poll, same as record_exp_sample, but there's
-  # no track_pulse distinction here since nothing here is pulse-grained.
-  def self.record_lifetime_exp_sample!(new_experience)
-    old = @data[:prev_lifetime_exp]
-    if new_experience && old && new_experience > old
-      record_history_gain!(exp: new_experience - old, at: Time.now)
+  # Use the game's reported distance when available, then advance it with
+  # each lifetime AXP update. Before the first report, use the usual interval.
+  def self.exp_next_atp_now
+    asc = @data[:ascension_exp]
+    return @data[:exp_next_atp] unless asc
+
+    anchor_asc, distance = @data[:atp_reference]
+    if anchor_asc && distance && asc >= anchor_asc
+      return distance if asc == anchor_asc
+
+      return (distance - (asc - anchor_asc) - 1) % ASCENSION_EXP_PER_ATP + 1
     end
-    @data[:prev_lifetime_exp] = new_experience if new_experience
+    ASCENSION_EXP_PER_ATP - (asc % ASCENSION_EXP_PER_ATP)
+  end
+
+  # Rows computed from the clock (an average over elapsed time, ETAs) change on
+  # every one-second tick with no new data; they are left out of the "has the
+  # panel changed" test and refresh with the next real change or the 30-second
+  # redraw. Comparing them made the panel redraw every second, and Saga stopped
+  # drawing it (Daenamaryllis 2026-12-11: last drawn 12:56:23, then 2,900 updates
+  # over 50 minutes it never showed).
+  CLOCK_ROWS = %i[avg_exp_hour eta_next_tp eta_next_atp lumnis_reset].freeze
+
+  def self.change_key(values)
+    snapshot(values.reject { |key, _| CLOCK_ROWS.include?(key) }) + [values.keys.map { |key| row_label(key) }]
   end
 
   def self.row_value(key)
@@ -829,15 +956,15 @@ module ExpPanel
     when :long_term_exp    then commas(d[:long_term_exp])
     when :exp_next_tp      then commas(d[:exp_next_tp])
     when :eta_next_tp      then eta_string(d[:exp_next_tp], avg_exp_per_hour)
-    when :exp_next_atp     then commas(d[:exp_next_atp])
-    when :eta_next_atp     then eta_string(d[:exp_next_atp], avg_asc_per_hour)
+    when :exp_next_atp     then commas(exp_next_atp_now)
+    when :eta_next_atp     then eta_string(exp_next_atp_now, avg_asc_per_hour)
     when :ptps_mtps        then (d[:ptps] || d[:mtps]) ? "#{d[:ptps] || '--'}/#{d[:mtps] || '--'}" : "--"
     when :atps             then d[:atps] ? d[:atps].to_s : "--"
     when :exp_today
       total = (d[:today_exp_gained] || 0) + (d[:today_asc_gained] || 0)
       (d[:today_exp_gained] || d[:today_asc_gained]) ? commas(total) : "--"
     when :avg_exp_hour
-      (d[:today_exp_gained] || d[:today_asc_gained]) ? commas(avg_exp_per_hour + avg_asc_per_hour) : "--"
+      (d[:today_exp_gained] || d[:today_asc_gained]) ? commas((avg_exp_per_hour + avg_asc_per_hour).to_i) : "--"
     when :exp_last_hour    then commas(last_hour_sum(@exp_history) + last_hour_sum(@asc_history))
     when :exp_per_pulse    then d[:last_pulse_gain] ? commas(d[:last_pulse_gain]) : "--"
     when :best_pulse       then d[:best_pulse_gain] ? commas(d[:best_pulse_gain]) : "--"
@@ -848,8 +975,7 @@ module ExpPanel
       v = history_period_value(hist_period(key), "asc")
       v ? commas(v) : "--"
     when :hist_atp_week, :hist_atp_month, :hist_atp_year
-      v = history_period_value(hist_period(key), "asc")
-      v ? (v / ASCENSION_EXP_PER_ATP).to_s : "--"
+      history_atp_value(hist_period(key))
     when :lumnis_donations then d[:lumnis_donations] || "Unknown (run *exp refresh)"
     when :lumnis_stage     then d[:lumnis_stage] || "Unknown (run *exp refresh)"
     when :lumnis_reset
@@ -869,7 +995,9 @@ module ExpPanel
       else "Unknown (run *exp refresh)"
       end
     when :rpa then d[:rpa] ? "Active" : "--"
-    when :exp_scroll then d[:exp_scroll_expires_text] || "--"
+    when :exp_scroll
+      expires = d[:exp_scroll_expires_at]
+      expires && expires > Time.now ? expires.strftime("%m/%d @ %-I:%M%P") : "--"
     when :resource_type
       type = d[:resource_type]
       (type.nil? || type.to_s.strip.empty?) ? "None detected" : type.to_s
@@ -886,7 +1014,11 @@ module ExpPanel
   # is in progress (per the user's own x2/x3/x4/x5 numbering, matching
   # TIER_STAGE), otherwise the plain "Lumnis Stage:" ROW_LABELS default.
   def self.row_label(key)
-    if key == :lumnis_stage && @data[:lumnis_stage_num]
+    if key == :exp_next_tp && @data[:level] && @data[:level] < 100
+      "Exp -> Lvl"
+    elsif key == :eta_next_tp && @data[:level] && @data[:level] < 100
+      "ETA -> Lvl"
+    elsif key == :lumnis_stage && @data[:lumnis_stage_num]
       "Lumnis Stage x#{@data[:lumnis_stage_num]}"
     elsif key == :resource_total
       type = @data[:resource_type].to_s.strip
@@ -896,17 +1028,27 @@ module ExpPanel
     end
   end
 
-  def self.build_dialog
+  def self.build_dialog(values = nil)
     out = String.new("<dialogData id='ExpPanel' clear='t'>")
     top = 0
     pending_spacer_key = nil
+    visible = lambda do |keys|
+      keys.reject { |key| ignored.include?(key.to_s) || (RESOURCE_KEYS.include?(key) && !resource_enabled) }
+    end
+    # Saga ignores justify='right' on labels and lays a label out in its
+    # fixed pixel width, so a separate label widget left a gap after every
+    # short label. Instead each row is ONE label, the label (no colon) padded
+    # with non-breaking spaces to the longest visible label, then "| value".
+    # The panel font is monospaced, so the bars line up exactly and sit
+    # right after the longest label.
+    label_chars = SECTIONS.flat_map { |_, keys| visible.call(keys) }.map { |key| row_label(key).to_s.length }.max.to_i
 
     SECTIONS.each_with_index do |(title, keys), section_idx|
-      visible_keys = keys.reject { |key| ignored.include?(key.to_s) || (RESOURCE_KEYS.include?(key) && !resource_enabled) }
+      visible_keys = visible.call(keys)
       next if visible_keys.empty?
 
       if pending_spacer_key && !ignored.include?(pending_spacer_key)
-        out << "<label id='exp_spc_#{pending_spacer_key}' value='' justify='left' left='0' top='#{top}' width='#{LABEL_WIDTH + value_width}' height='#{ROW_HEIGHT}' />"
+        out << "<label id='exp_spc_#{pending_spacer_key}' value='' justify='left' left='0' top='#{top}' width='#{LABEL_WIDTH + value_col_width}' height='#{ROW_HEIGHT}' />"
         unless hide_arrows
           out << "<link id='exp_spc_x_#{pending_spacer_key}' value='#{REMOVE_ICON}' cmd='*exp ignore #{pending_spacer_key}' justify='left' left='#{remove_left}' top='#{top}' width='#{REMOVE_WIDTH}' height='#{ROW_HEIGHT}' />"
         end
@@ -914,30 +1056,18 @@ module ExpPanel
       end
       pending_spacer_key = nil
 
-      out << "<link id='exp_hdr_#{section_idx}' value='#{sanitize_xml("-- #{title} --")}' cmd='' justify='left' left='0' top='#{top}' width='#{LABEL_WIDTH + value_width + REMOVE_WIDTH}' height='#{ROW_HEIGHT}' />"
+      out << "<link id='exp_hdr_#{section_idx}' value='#{sanitize_xml(title)}' cmd='' justify='left' left='0' top='#{top}' width='#{LABEL_WIDTH + value_col_width + REMOVE_WIDTH}' height='#{ROW_HEIGHT}' />"
       top += ROW_HEIGHT
 
       visible_keys.each do |key|
-        label = row_label(key)
-        out << "<label id='exp_lbl_#{key}' value='#{sanitize_xml("#{label}:")}' justify='left' left='#{LABEL_LEFT}' top='#{top}' width='#{LABEL_WIDTH}' height='#{ROW_HEIGHT}' />"
-        if key == :field_exp
-          # Field Exp specifically -- link instead of label (so the
-          # panel's font-override/color Settings actually apply, same
-          # reason commspanel_sagapanel.lic's rows are links). Tried
-          # wrapping the value in a real <output class="mono"/>...
-          # <output class=""/> pair (the same one the "experience"
-          # command's own report uses) -- confirmed NOT to work: Saga's
-          # dialog widget value attribute isn't parsed as XML the way the
-          # main text stream is, so it just showed the literal tag text
-          # instead of applying mono formatting. Reverted to plain text
-          # value; font='mono' as a widget attribute is unconfirmed too
-          # (no precedent anywhere else in this codebase), so it's left
-          # off rather than guessed at again. cmd is a real action (*exp
-          # refresh), not a throwaway required-attribute filler.
-          out << "<link id='exp_val_#{key}' value='#{sanitize_xml(row_value(key))}' cmd='*exp refresh' justify='left' left='#{VALUE_LEFT}' top='#{top}' width='#{value_width}' height='#{ROW_HEIGHT}' />"
-        else
-          out << "<label id='exp_val_#{key}' value='#{sanitize_xml(row_value(key))}' justify='left' left='#{VALUE_LEFT}' top='#{top}' width='#{value_width}' height='#{ROW_HEIGHT}' />"
-        end
+        label = row_label(key).to_s
+        value = (values ? values.fetch(key) : row_value(key)).to_s
+        # Field Exp used to be a separate <link> (click to *exp refresh),
+        # which Saga drew in link blue and offset a few pixels from the
+        # labels. It is a plain label like every other row now; *exp
+        # refresh still works as a typed command.
+        row = sanitize_xml(label) + NBSP * [label_chars - label.length, 0].max + sanitize_xml(DIVIDER + value)
+        out << "<label id='exp_row_#{key}' value='#{row}' justify='left' left='#{LABEL_LEFT}' top='#{top}' width='#{remove_left - LABEL_LEFT - 2}' height='#{ROW_HEIGHT}' />"
         unless hide_arrows
           out << "<link id='exp_x_#{key}' value='#{REMOVE_ICON}' cmd='*exp ignore #{key}' justify='left' left='#{remove_left}' top='#{top}' width='#{REMOVE_WIDTH}' height='#{ROW_HEIGHT}' />"
         end
@@ -950,70 +1080,96 @@ module ExpPanel
     out
   end
 
-  def self.snapshot
-    ROW_KEYS.map { |key| row_value(key) } + [ignored.sort, resource_enabled, hide_arrows]
+  def self.display_values
+    ROW_KEYS.reject { |key| ignored.include?(key.to_s) || (RESOURCE_KEYS.include?(key) && !resource_enabled) }
+            .to_h { |key| [key, row_value(key)] }
   end
 
-  # Passive parse of the game's own native experience-bar dialog -- no
-  # command sent, updates whenever the client itself refreshes that
-  # widget (e.g. every pulse while it's open).
-  def self.observe_expr_dialog(server_string)
-    return unless server_string.include?("dialogData id='expr'") || server_string.include?('dialogData id="expr"')
+  def self.snapshot(values = display_values)
+    [values, ignored.sort, resource_enabled, hide_arrows, value_width]
+  end
 
-    if server_string =~ /value=['"]Level (\d+)['"]/
-      @data[:level] = Regexp.last_match(1).to_i
+  def self.numeric_value(text)
+    value = text.to_s.delete(',')
+    value.to_i if value.match?(/\A\d+\z/)
+  end
+
+  def self.xml_attribute(tag, name)
+    tag[/\s#{name}=['"]([^'"]*)['"]/, 1] if tag
+  end
+
+  MIND_FIELDS = { "field_exp" => :field_exp, "max_field_exp" => :field_exp_max,
+                  "exp" => :experience, "ascension_exp" => :ascension_exp, "until_next" => :exp_next_tp }.freeze
+
+  # Decode the specific progress bars. Sagastream can deliver several
+  # dialogs in one string, so fields must come from the expr block itself.
+  def self.observe_expr_dialog(server_string, at: Time.now)
+    server_string.scan(/<dialogData\b[^>]*\sid=['"]expr['"][^>]*>(.*?)<\/dialogData>/m).each do |(dialog)|
+      mind = dialog[/<progressBar\b[^>]*\sid=['"]mindState['"][^>]*>/]
+      next_level = dialog[/<progressBar\b[^>]*\sid=['"]nextLvlPB['"][^>]*>/]
+      sample = {}
+      level = dialog[/\bvalue=['"]Level (\d+)['"]/, 1]
+      sample[:level] = level.to_i if level
+      if mind
+        MIND_FIELDS.each do |attr, key|
+          number = numeric_value(xml_attribute(mind, attr))
+          sample[key] = number unless number.nil?
+        end
+      end
+
+      case xml_attribute(next_level, "text")
+      when /\A([\d,]+) experience\z/
+        experience = numeric_value(Regexp.last_match(1))
+        if experience
+          sample[:experience] ||= experience
+          sample[:exp_next_tp] ||= EXP_PER_CAPPED_TP - (experience % EXP_PER_CAPPED_TP)
+        end
+      when /\A([\d,]+) until next level\z/
+        sample[:exp_next_tp] ||= numeric_value(Regexp.last_match(1))
+      end
+
+      next if sample.empty? && !mind
+      next unless apply_exp_sample!(sample.compact, at: at, track_pulse: true)
+
+      @data[:last_native_at] = at
+      observe_mind_bonuses(mind, at) if mind
     end
-    if server_string =~ /field_exp=['"](\d+)['"]/
-      @data[:field_exp] = Regexp.last_match(1).to_i
-    end
-    if server_string =~ /max_field_exp=['"](\d+)['"]/
-      @data[:field_exp_max] = Regexp.last_match(1).to_i
-    end
-    if server_string =~ /ascension_exp=['"](\d+)['"]/
-      @data[:ascension_exp] = Regexp.last_match(1).to_i
-    end
-    if server_string =~ /fashlonae=['"](\d+)['"]/
-      # Confirmed values seen so far: 0, 1, and (as of a live capture
-      # where the on-trigger text and this attribute arrived in the same
-      # moment) 2. Mapped to the same three fashlonae_state values the
-      # "lumnis info" text confirms (see sync_lumnis_with_fashlonae! for
-      # the full breakdown) -- 0 -> ineligible, 2 -> active (confirmed via
-      # that live capture), 1 -> eligible by elimination, since it's the
-      # only remaining slot for the three known real states. Not directly
-      # observed against the "with N day(s) remaining" text the way 0/2
-      # are confirmed, so treated as inferred rather than certain -- a
-      # future refresh's text-based read always wins over this if they
-      # ever disagree. Raw value kept in fashlonae_raw regardless.
-      raw = Regexp.last_match(1)
-      @data[:fashlonae_raw] = raw.to_i
-      new_state = case raw
-                  when "0" then "ineligible"
-                  when "2" then "active"
-                  else "eligible"
-                  end
-      # fashlonae_since is only ever stamped by the exact on/off trigger
-      # text (see observe_tutelage_text) -- this attribute alone can arrive
-      # already showing Tutelage active on script start (it was active
-      # before the panel opened), where we genuinely don't know when it
-      # started, so we only ever clear the timestamp here, never set it.
-      if new_state != @data[:fashlonae_state]
-        @data[:fashlonae_since] = nil unless new_state == "active"
-        @data[:fashlonae_state] = new_state
-        sync_lumnis_with_fashlonae!
-        # This dialog can push on nearly every pulse -- only write to disk
-        # when the value actually changes, not on every single push.
-        save_lumnis_state!
+  end
+
+  def self.observe_mind_bonuses(mind, at)
+    @data[:rpa] = xml_attribute(mind, "rpa").to_f.positive?
+    old = @data.values_at(:lumnis_stage, :lumnis_stage_num, :fashlonae_state)
+    tier = numeric_value(xml_attribute(mind, "lumnis"))
+    tutelage = numeric_value(xml_attribute(mind, "fashlonae"))
+    @data[:fashlonae_raw] = tutelage
+
+    if tutelage == 2
+      @data[:fashlonae_state] = "active"
+      sync_lumnis_with_fashlonae!
+    elsif TIER_STAGE.value?(tier)
+      if @data[:lumnis_stage_num] != tier
+        @data[:lumnis_stage] = "Active"
+        @lumnis_refresh_requested = true
+      end
+      @data[:lumnis_stage_num] = tier
+      @data[:lumnis_cycle_active] = true
+      @data[:fashlonae_state] = "ineligible"
+    else
+      if @data[:lumnis_cycle_active]
+        @data[:lumnis_stage] = "Inactive"
+        @data[:lumnis_stage_num] = nil
+        @data[:lumnis_cycle_active] = false
+        @lumnis_refresh_requested = true
+      end
+      # A redeemed, inactive orb does not establish eligibility on its own.
+      if tutelage == 1 && @data[:fashlonae_state] == "active"
+        @data[:fashlonae_state] = "eligible"
+      elsif tutelage.nil? || tutelage.zero?
+        @data[:fashlonae_state] = "ineligible"
       end
     end
-    if server_string =~ /\bexp=['"](\d+)['"]/
-      @data[:experience] = Regexp.last_match(1).to_i
-    end
-    if server_string =~ /until_next=['"](\d+)['"]/
-      @data[:exp_next_tp] = Regexp.last_match(1).to_i
-    end
-    record_exp_sample(@data[:ascension_exp], track_pulse: true)
-    record_lifetime_exp_sample!(@data[:experience])
-    @data[:last_updated] = Time.now
+    @data[:last_mind_at] = at
+    save_lumnis_state! if old != @data.values_at(:lumnis_stage, :lumnis_stage_num, :fashlonae_state)
   end
 
   # Fash'lo'nae's Tutelage has exact, symmetric on/off narrative lines
@@ -1027,7 +1183,7 @@ module ExpPanel
   def self.observe_tutelage_text(server_string)
     if server_string =~ TUTELAGE_ON_RX
       @data[:fashlonae_state] = "active"
-      @data[:fashlonae_since] = Time.now
+      @data[:fashlonae_raw] = 2
       # Per the user: Tutelage can only ever trigger once the Gift of
       # Lumnis cycle has ended (matches the wiki page too), so seeing
       # this line firing is itself proof the cycle is over -- update
@@ -1044,7 +1200,7 @@ module ExpPanel
       # "ineligible". The next *exp refresh/lumnis info corrects this for
       # real if the window has actually closed by then.
       @data[:fashlonae_state] = "eligible"
-      @data[:fashlonae_since] = nil
+      @data[:fashlonae_raw] = 1
       save_lumnis_state!
     end
   end
@@ -1059,244 +1215,196 @@ module ExpPanel
   ELVEN_TIME_ZONE = "America/New_York".freeze
   EXP_SCROLL_RX = /You currently are enlightened, earning \+50% base experience until (\d{1,2})\/(\d{1,2})\/(\d{4}) at (\d{1,2}):(\d{2}) elven time standard\./.freeze
 
-  def self.observe_exp_scroll_text(server_string)
-    return unless server_string =~ EXP_SCROLL_RX
+  def self.exp_scroll_expiry(text)
+    match = EXP_SCROLL_RX.match(text)
+    return unless match
 
-    month, day, year, hour, minute = Regexp.last_match.captures.map(&:to_i)
+    month, day, year, hour, minute = match.captures.map(&:to_i)
     eastern = TZInfo::Timezone.get(ELVEN_TIME_ZONE)
-    local_time = eastern.local_time(year, month, day, hour, minute).getlocal
-    @data[:exp_scroll_expires_text] = local_time.strftime("%m/%d @ %-I:%M%P")
-  rescue StandardError
+    eastern.local_time(year, month, day, hour, minute).getlocal
+  rescue ArgumentError, TZInfo::AmbiguousTime, TZInfo::PeriodNotFound
     nil
   end
 
-  # Blocks (with a hard timeout, unlike wait_until) until block returns
-  # true, then makes sure hook_id is torn down either way. Used instead of
-  # wait_until because a scoop hook can otherwise sit registered forever
-  # if its anchor line never shows (e.g. the put command got eaten by
-  # roundtime/a lock).
-  def self.wait_for_capture(hook_id, timeout: 15)
-    deadline = Time.now + timeout
-    until yield || Time.now >= deadline
-      sleep 0.25
+  # Socket hooks enqueue observations in stream order. The script thread
+  # owns counters, reports, history writes, and the displayed snapshot.
+  def self.enqueue_game_update(server_string)
+    if (server_string.include?("<dialogData") && server_string.include?("expr")) ||
+       TUTELAGE_ON_RX.match?(server_string) || TUTELAGE_OFF_RX.match?(server_string) || EXP_SCROLL_RX.match?(server_string)
+      GAME_UPDATES << [Time.now, server_string.dup]
     end
-  ensure
-    DownstreamHook.remove(hook_id) rescue nil
+    server_string
   end
 
-  # Both scoops below extract fields directly off each recognized line as
-  # it arrives, the same way lumnismon.lic's own scoop procs do, rather
-  # than buffering everything from put until the next <prompt> and
-  # regex-scanning the blob afterward. That blob approach used to swallow
-  # (and lose) any unrelated concurrent traffic -- room events, other
-  # players' actions, anything with its own <prompt> -- landing between
-  # our put and the real response, and a busy moment could make that
-  # unrelated prompt arrive FIRST, ending the capture before our
-  # command's actual response ever printed (silent failure, only ever
-  # working while nothing else was happening). Matching on each field's
-  # own distinct wording instead means capture only starts once we've
-  # actually seen real command output, and anything unrecognized always
-  # passes through untouched rather than getting swallowed on a guess.
+  def self.drain_game_updates!
+    until GAME_UPDATES.empty?
+      at, raw = GAME_UPDATES.pop(true)
+      observe_expr_dialog(raw, at: at)
+      observe_tutelage_text(raw)
+      expires = exp_scroll_expiry(raw)
+      @data[:exp_scroll_expires_at] = expires if expires
+    end
+  end
+
+  EXP_REPORT_START = /\A(?:\s|<[^>]*>)*Level:\s*\d+\s+Fame:/.freeze
+  LUMNIS_TIER_RX = /You have ([\d,]+) points? of (tripled|doubled|quadrupled|quintupled) experience (?:remaining\b|followed by [\d,]+ points? of \w+ experience)/.freeze
+  LUMNIS_REPORT_START = /\A(?:\s|<[^>]*>)*(?:#{LUMNIS_TIER_RX}|Your Gift of Lumnis (?:has expired|will restart)|Because your account is free,)/.freeze
+  LUMNIS_RESTART_RX = /Your Gift of Lumnis will restart as soon as you (?:gain|absorb) experience/.freeze
+  TUTELAGE_ELIGIBLE_RX = /You are receiving Fash'lo'nae's Tutelage with [\d,]+ day(?:s|\(s\))? remaining\./.freeze
+  TUTELAGE_INELIGIBLE_RX = /You are not presently receiving Fash'lo'nae's Tutelage\./.freeze
+  LUMNIS_REPORT_DETAIL = /\A\s*(?:
+    Your\ Gift\ of\ Lumnis\ (?:is\ scheduled|schedule)\b|
+    It\ is\ scheduled\ to\ refresh\ in\ |
+    You\ (?:last\ used\ a\ Lumnis\ scheduling\ option|have\ not\ selected\ a\ Gift\ of\ Lumnis\ schedule)\b|
+    You\ have\ (?:[\d,]+|no)\ available\ uses?\ of\ LUMNIS\ SCHEDULE\b|
+    You\ have\ (?:made\ [\d,]+|not\ made\ any)\ recent\ donations\ to\ the\ Temple\ of\ Lumnis\.|
+    #{TUTELAGE_ELIGIBLE_RX}|#{TUTELAGE_INELIGIBLE_RX}
+  )/x.freeze
+
+  def self.capture_panel_reply(command, start_pattern)
+    options = { silent: true, use_fput: false, timeout: 5 }
+    if Lich::Util.respond_to?(:capture_command)
+      result = Lich::Util.capture_command(command, start_pattern, **options)
+      return result.lines if result.complete?
+    else
+      lines = Lich::Util.issue_command(command, start_pattern, **options)
+      return lines if lines.last.to_s.include?("<prompt")
+    end
+    nil
+  end
+
+  def self.report_text(lines)
+    Array(lines).join("\n").gsub(/<[^>]*>/, "")
+  end
+
+  def self.parse_exp_report(lines)
+    text = report_text(lines)
+    level = text[/^\s*Level:\s*(\d+)\s+Fame:/, 1]
+    xp = text.match(/^\s*Experience:\s*([\d,]+)\s+Field Exp:\s*([\d,]+)\s*\/\s*([\d,]+)/)
+    tp = text.match(%r{^\s*PTPs/MTPs:\s*([\d,]+)/([\d,]+)})
+    return unless level && xp && tp
+
+    exp, field, maximum = xp.captures.map { |number| numeric_value(number) }
+    return unless exp && field && maximum
+
+    asc = numeric_value(text[/^\s*Ascension Exp:\s*([\d,]+)/, 1])
+    total = numeric_value(text[/^\s*Total Exp:\s*([\d,]+)/, 1])
+    return if asc && total && exp + asc != total
+
+    { level: level.to_i, experience: exp, field_exp: field, field_exp_max: maximum, ascension_exp: asc,
+      long_term_exp: numeric_value(text[/^\s*Long-Term Exp:\s*([\d,]+)/, 1]),
+      exp_next_tp: numeric_value(text[/^\s*Exp (?:to next TP|until lvl):\s*([\d,]+)/, 1]),
+      exp_next_atp: numeric_value(text[/\bExp to next ATP:\s*([\d,]+)/, 1]),
+      ptps: numeric_value(tp[1]), mtps: numeric_value(tp[2]), atps: numeric_value(text[/\bATPs:\s*([\d,]+)/, 1]),
+      rpa: text.match?(/^\s*Your recent adventures echo powerfully in your mind\./),
+      exp_scroll_expires_at: exp_scroll_expiry(text) }
+  end
+
   def self.refresh_experience!
-    done = false
-    filter = false
-    hook_id = "exppanel_capture_experience"
-    DownstreamHook.remove(hook_id) rescue nil
-    DownstreamHook.add(hook_id, proc do |server_string|
-      case server_string
-      when /^\s*Level:\s*(\d+)\s+Fame:/
-        filter = true
-        @data[:level] = Regexp.last_match(1).to_i
-        next(nil)
-      when /^\s*$/
-        next(nil) if filter
-      when /Experience:\s*([\d,]+)\s+Field Exp:\s*([\d,]+)\/([\d,]+)/
-        if filter
-          @data[:experience] = Regexp.last_match(1).delete(',').to_i
-          @data[:field_exp] = Regexp.last_match(2).delete(',').to_i
-          @data[:field_exp_max] = Regexp.last_match(3).delete(',').to_i
-        end
-        next(nil) if filter
-      when /Ascension Exp:\s*([\d,]+)/
-        @data[:ascension_exp] = Regexp.last_match(1).delete(',').to_i if filter
-        next(nil) if filter
-      when /Total Exp:\s*([\d,]+)/
-        @data[:total_exp] = Regexp.last_match(1).delete(',').to_i if filter
-        next(nil) if filter
-      when /Long-Term Exp:\s*([\d,]+)/
-        @data[:long_term_exp] = Regexp.last_match(1).delete(',').to_i if filter
-        next(nil) if filter
-      when /Exp to next TP:\s*([\d,]+)\s+Exp to next ATP:\s*([\d,]+)/
-        if filter
-          @data[:exp_next_tp] = Regexp.last_match(1).delete(',').to_i
-          @data[:exp_next_atp] = Regexp.last_match(2).delete(',').to_i
-        end
-        next(nil) if filter
-      when %r{PTPs/MTPs:\s*(\d+)/(\d+)\s+ATPs:\s*(\d+)}
-        if filter
-          @data[:ptps] = Regexp.last_match(1).to_i
-          @data[:mtps] = Regexp.last_match(2).to_i
-          @data[:atps] = Regexp.last_match(3).to_i
-        end
-        next(nil) if filter
-      when /^Your mind (?:is|can't take)/
-        next(nil) if filter
-      when /Your recent adventures echo powerfully in your mind\.|You feel a heightened understanding of events around you|You feel a strange sense of serenity/
-        @data[:rpa] = true if filter
-        next(nil) if filter
-      when EXP_SCROLL_RX
-        observe_exp_scroll_text(server_string) if filter
-        next(nil) if filter
-      when /You have been experiencing the Wisdom of the Ages for \d+ months?\./
-        next(nil) if filter
-      when /^<prompt time=/
-        if filter
-          DownstreamHook.remove(hook_id)
-          done = true
-        end
-        next(server_string)
-      else
-        next(server_string)
-      end
-      server_string
-    end)
-    silence_me
-    put "experience"
-    silence_me
-    wait_for_capture(hook_id) { done }
-    record_exp_sample(@data[:ascension_exp], track_pulse: false)
-    record_lifetime_exp_sample!(@data[:experience])
-    @data[:last_updated] = Time.now
+    requested_at = Time.now
+    lines = capture_panel_reply("experience", EXP_REPORT_START)
+    drain_game_updates!
+    report = parse_exp_report(lines) if lines
+    return false unless report
+
+    # Balances and LTE come only from the report. A newer live frame still
+    # wins for fields it also reports, even if the lifetime totals are equal.
+    polled = %i[ptps mtps atps long_term_exp exp_next_atp exp_scroll_expires_at]
+    @data.merge!(report.select { |key, _| polled.include?(key) })
+    if report[:ascension_exp] && report[:exp_next_atp]
+      @data[:atp_reference] = report.values_at(:ascension_exp, :exp_next_atp)
+    end
+    if @data[:last_native_at] && @data[:last_native_at] >= requested_at &&
+       @data[:experience] && @data[:experience] >= report[:experience]
+      %i[level field_exp field_exp_max exp_next_tp].each { |key| report.delete(key) if @data[key] }
+      report.delete(:rpa) if @data[:last_mind_at] && @data[:last_mind_at] >= requested_at
+    end
+    apply_exp_sample!(report.compact)
+    true
   end
 
   def self.refresh_lumnis!
-    done = false
-    filter = false
-    lumnis_result = nil
-    hook_id = "exppanel_capture_lumnis"
-    DownstreamHook.remove(hook_id) rescue nil
-    DownstreamHook.add(hook_id, proc do |server_string|
-      case server_string
-      # The tier-in-progress/ready/f2p sentence and the "scheduled to
-      # refresh in..." sentence are one combined server line (same as
-      # lumnismon.lic observes) -- stash the whole thing and split it on
-      # "." afterward rather than trying to match both halves as separate
-      # case branches, since only the first match wins in a case/when.
-      when /It is scheduled to refresh|restart as soon as you absorb experience|Because your account is free,/
-        filter = true
-        lumnis_result = server_string
-        next(nil)
-      when /^\s*$/
-        next(nil) if filter
-      when /Your Gift of Lumnis has expired for this week\./
-        # Its own trigger, same as the primary "It is scheduled to
-        # refresh/..." branch above -- NOT gated behind filter already
-        # being true. This line can arrive as the FIRST relevant line in
-        # the whole response (exactly the case where Fash'lo'nae's
-        # Tutelage is already active, since Lumnis has to have expired
-        # for that), and gating it behind a filter that was never set
-        # true meant Lumnis Stage silently never updated at all in that
-        # state.
-        filter = true
-        @data[:lumnis_stage] = "Expired this week"
-        @data[:lumnis_stage_num] = nil
-        @data[:lumnis_cycle_active] = false
-        next(nil)
-      when /You have made ([\d,]+) recent donations to the Temple of Lumnis\./
-        @data[:lumnis_donations] = Regexp.last_match(1) if filter
-        next(nil) if filter
-      when /You have not made any recent donations to the Temple of Lumnis\./
-        @data[:lumnis_donations] = "None" if filter
-        next(nil) if filter
-      # "You are not presently receiving Fash'lo'nae's Tutelage." -- seen
-      # while the Gift of Lumnis cycle is still running, confirmed
-      # "ineligible" (see sync_lumnis_with_fashlonae! for the full
-      # breakdown of all three states).
-      when /not presently receiving Fash'lo'nae's Tutelage/
-        if filter
-          @data[:fashlonae_state] = "ineligible"
-          @data[:fashlonae_since] = nil
-        end
-        next(nil) if filter
-      # "You are receiving Fash'lo'nae's Tutelage with N day(s)
-      # remaining." -- the cycle has ended and the eligibility window is
-      # open; confirmed "eligible", not "Active".
-      when /receiving Fash'lo'nae's Tutelage with ([\d,]+) day/
-        if filter
-          @data[:fashlonae_state] = "eligible"
-          @data[:fashlonae_since] = nil
-          @data[:fashlonae_days_remaining] = Regexp.last_match(1).delete(",").to_i
-          sync_lumnis_with_fashlonae!
-        end
-        next(nil) if filter
-      # Incidental lines real "lumnis info" output also includes that
-      # this script has no use for -- swallowed rather than left to leak
-      # through visibly, same lines lumnismon.lic's own filter already
-      # covers (Your Gift of Lumnis is scheduled to start.../You last
-      # used a Lumnis scheduling option.../You have N available uses of
-      # LUMNIS SCHEDULE., etc). Any other/unrecognized Fash'lo'nae's
-      # Tutelage phrasing also falls in here rather than leaking visibly
-      # or guessing at a state -- only the two confirmed patterns above
-      # ever change fashlonae_state.
-      when /Your Gift of Lumnis is scheduled|You have [,\d]+ available uses? of |You have no available uses of |You last used a Lumnis scheduling option|You have not selected a Gift of Lumnis schedule\.|Fash'lo'nae's Tutelage/
-        next(nil) if filter
-      when /^<prompt time=/
-        if filter
-          DownstreamHook.remove(hook_id)
-          done = true
-        end
-        next(server_string)
-      else
-        next(server_string)
-      end
-      server_string
-    end)
-    silence_me
-    put "lumnis info"
-    silence_me
-    wait_for_capture(hook_id) { done }
-    parse_lumnis_result!(lumnis_result) if lumnis_result
+    @lumnis_refresh_requested = false
+    lines = capture_lumnis_reply
+    drain_game_updates!
+    return false unless lines && parse_lumnis_result!(lines)
+
     save_lumnis_state!
-    @data[:last_updated] = Time.now
+    true
   end
 
-  # lumnis_result is the single combined sentence captured above, e.g.
-  # "You have 5,713 points of doubled experience remaining. It is
-  # scheduled to refresh in 5 days, 3 hours, 12 minutes." -- split on "."
-  # the same way lumnismon.lic's parse_result_array does.
-  def self.parse_lumnis_result!(lumnis_result)
-    if lumnis_result =~ /restart as soon as you absorb experience/
-      @data[:lumnis_stage] = "Ready (restarts on next exp)"
-      @data[:lumnis_stage_num] = nil
-      @data[:lumnis_cycle_active] = false
-      @data[:lumnis_reset_at] = Time.now
-      return
+  def self.capture_lumnis_reply
+    hook = "#{Script.current.name}_lumnis_filter"
+    in_report = false
+    # Lich captures the original chunk before ordinary downstream hooks.
+    # Filter the report's text while passing prompt and game-state XML through.
+    DownstreamHook.add(hook, proc do |chunk|
+      visible = chunk.each_line.reject do |line|
+        if line.include?("<prompt")
+          in_report = false
+          next false
+        end
+
+        text = line.sub(/<d\b[^>]*>LUMNIS SCHEDULE<\/d>/, "LUMNIS SCHEDULE")
+        next false if text.include?("<")
+
+        start = text.match?(LUMNIS_REPORT_START)
+        in_report ||= start
+        start || (in_report && (text.strip.empty? || text.match?(LUMNIS_REPORT_DETAIL)))
+      end.join
+      visible unless visible.empty?
+    end)
+    capture_panel_reply("lumnis info", LUMNIS_REPORT_START)
+  ensure
+    DownstreamHook.remove(hook) if hook
+  end
+
+  def self.parse_lumnis_result!(lines, now: Time.now)
+    text = report_text(lines)
+    tier_match = text.match(/^\s*#{LUMNIS_TIER_RX}/)
+    ready = text.match?(LUMNIS_RESTART_RX)
+    stage, tier = if tier_match
+                    ["#{tier_match[1]} pts", TIER_STAGE[tier_match[2]]]
+                  elsif ready
+                    ["Ready (restarts on next exp)", nil]
+                  elsif text.include?("Your Gift of Lumnis has expired for this week.")
+                    ["Expired this week", nil]
+                  elsif text.include?("Because your account is free,")
+                    ["Unavailable", nil]
+                  end
+    return false unless stage
+
+    @data[:lumnis_stage] = stage
+    @data[:lumnis_stage_num] = tier
+    @data[:lumnis_cycle_active] = !tier.nil?
+    time_part = text[/It is scheduled to refresh in ([^.]+)/, 1]
+    if ready
+      @data[:lumnis_reset_at] = now
+    elsif time_part
+      seconds = { day: 86400, hour: 3600, minute: 60, second: 1 }.sum do |unit, duration|
+        numeric_value(time_part[/(\d[\d,]*)\s+#{unit}s?\b/, 1]).to_i * duration
+      end
+      @data[:lumnis_reset_at] = now + seconds
+    else
+      @data[:lumnis_reset_at] = nil
     end
 
-    sentences = lumnis_result.split(".")
-
-    if sentences[0] =~ /([\d,]+)\s+points? of (tripled|doubled|quadrupled|quintupled) experience/
-      pts = Regexp.last_match(1)
-      tier = Regexp.last_match(2)
-      # Stage number goes in the row's LABEL ("Lumnis Stage x2:"), not the
-      # value, so the value can just be the pts count instead of repeating
-      # "Stage 2 (doubled)" and stretching the panel wider than it needs.
-      @data[:lumnis_stage_num] = TIER_STAGE[tier]
-      @data[:lumnis_stage] = "#{pts} pts"
-      @data[:lumnis_cycle_active] = true
+    donations = text[/You have made ([\d,]+) recent donations to the Temple of Lumnis\./, 1]
+    donations ||= "None" if text.include?("You have not made any recent donations to the Temple of Lumnis.")
+    @data[:lumnis_donations] = donations if donations
+    if text.match?(/^\s*#{TUTELAGE_INELIGIBLE_RX}/)
+      @data[:fashlonae_state] = "ineligible"
+    elsif text.match?(/^\s*#{TUTELAGE_ELIGIBLE_RX}/)
+      @data[:fashlonae_state] = @data[:fashlonae_raw] == 2 ? "active" : "eligible"
+      sync_lumnis_with_fashlonae!
     end
-
-    time_part = sentences[1].to_s
-    days = time_part[/(\d+)\s*days?/, 1].to_i
-    hours = time_part[/(\d+)\s*hours?/, 1].to_i
-    minutes = time_part[/(\d+)\s*minutes?/, 1].to_i
-    total_seconds = (days * 86400) + (hours * 3600) + (minutes * 60)
-    @data[:lumnis_reset_at] = Time.now + total_seconds if total_seconds > 0
+    true
   end
 
   def self.refresh_all!
-    refresh_experience!
-    refresh_lumnis!
+    experience_ok = refresh_experience!
+    lumnis_ok = refresh_lumnis!
+    experience_ok && lumnis_ok
   end
 
   # Lich::Resources.check (lib/attributes/resources.rb) is
@@ -1317,16 +1425,7 @@ module ExpPanel
     nil
   end
 
-  # refresh_experience!/refresh_lumnis!'s put/silence_me/wait_for_capture
-  # all resolve Script.current off the calling thread's identity, which
-  # only ever resolves correctly
-  # from the script's own thread (its top-level body, or the loop at the
-  # bottom of this file) -- NOT from inside an UpstreamHook proc, which
-  # runs on whatever thread is feeding it upstream commands and has no
-  # script identity of its own ("silence_me: cannot identify calling
-  # script."). So *exp refresh can't call refresh_all! directly from the
-  # hook; it just flips this flag, and the script's own main loop (below)
-  # does the actual refresh on its next tick.
+  # The script loop owns command capture. Upstream hooks only queue requests.
   @manual_refresh_requested = false
   # Same reasoning as manual_refresh_requested -- *exp importlogs reads
   # File I/O only (no Script.current dependency), but scanning hundreds of
@@ -1340,7 +1439,7 @@ module ExpPanel
   @resource_poll_requested = false
 
   class << self
-    attr_accessor :manual_refresh_requested, :log_import_requested, :resource_poll_requested
+    attr_accessor :manual_refresh_requested, :log_import_requested, :resource_poll_requested, :lumnis_refresh_requested
   end
 
   def self.request_manual_refresh!
@@ -1362,13 +1461,7 @@ ExpPanel.value_width = @exp_settings["exp"]["value_width"]
 ExpPanel.resource_enabled = @exp_settings["exp"]["resource_enabled"]
 ExpPanel.hide_arrows = @exp_settings["exp"]["hide_arrows"]
 
-# Restores last-known Lumnis Stage/Fash'lo'nae's Tutelage so the panel
-# shows real values immediately on start instead of "Unknown (run *exp
-# refresh)" -- most players leave this panel running at all times, but it
-# still gets restarted occasionally, and both of these only ever update
-# from an active refresh, never passively. fashlonae_since is intentionally
-# NOT restored here -- see the comment on save_lumnis_state! for why it's
-# never persisted at all.
+# Restore the last known stage while the game sends fresh data.
 ExpPanel.data[:lumnis_stage] = @exp_settings["exp"]["lumnis_stage"]
 ExpPanel.data[:lumnis_stage_num] = @exp_settings["exp"]["lumnis_stage_num"]
 ExpPanel.data[:lumnis_cycle_active] = @exp_settings["exp"]["lumnis_cycle_active"]
@@ -1381,12 +1474,12 @@ ExpPanel.data[:lumnis_cycle_active] = @exp_settings["exp"]["lumnis_cycle_active"
 # far more likely an old true was saved during the far more common
 # eligible-window state.
 raw_fashlonae = @exp_settings["exp"]["fashlonae"]
-ExpPanel.data[:fashlonae_state] = case raw_fashlonae
-                                   when true then "eligible"
-                                   when false then "ineligible"
-                                   when String then raw_fashlonae
-                                   else nil
-                                   end
+ExpPanel.data[:fashlonae_state] =
+  case raw_fashlonae
+  when true then "eligible"
+  when false then "ineligible"
+  when String then raw_fashlonae
+  end
 # Enforce the eligible/active-implies-expired invariant on restore too --
 # an old/stale saved lumnis_stage (e.g. nil, from before this fix) must
 # not leave Lumnis Stage showing "Unknown" while Tutelage is confirmed
@@ -1394,12 +1487,7 @@ ExpPanel.data[:fashlonae_state] = case raw_fashlonae
 ExpPanel.sync_lumnis_with_fashlonae!
 
 ExpPanel.load_history!
-# reset_today_if_new_day! must run first to stamp today_key -- otherwise
-# the next real gain event would see today_key unset, treat it as a new
-# day, and immediately zero back out what restore_today_from_history!
-# just restored.
 ExpPanel.reset_today_if_new_day!(Time.now)
-ExpPanel.restore_today_from_history!
 
 # Avg Exp/Hour's session clock -- matches uberbar_eo.lic's own first_pulse
 # reset exactly: stamped once here, at script (re)start, never persisted.
@@ -1410,82 +1498,74 @@ ExpPanel.data[:session_asc_gained] = 0
 exp_downstream_hook_id = "#{Script.current.name}_downstream"
 DownstreamHook.remove(exp_downstream_hook_id) rescue nil
 DownstreamHook.add(exp_downstream_hook_id, proc do |server_string|
-  ExpPanel.observe_expr_dialog(server_string)
-  ExpPanel.observe_tutelage_text(server_string)
-  server_string
+  ExpPanel.enqueue_game_update(server_string)
 end)
 
 exp_upstream_hook_id = "#{Script.current.name}_upstream"
 UpstreamHook.remove(exp_upstream_hook_id) rescue nil
-UpstreamHook.add(exp_upstream_hook_id, proc do |command|
-  case command.strip
-  when /\*exp\s+refresh\s*\z/i
+exp_command_handler = proc do |command|
+  case command
+  when /\A\*exp\s+refresh\s*\z/i
     ExpPanel.request_manual_refresh!
     respond "Exp Panel: refreshing..."
     nil
-  when /\*exp\s+importlogs\s*\z/i
+  when /\A\*exp\s+importlogs\s*\z/i
     ExpPanel.request_log_import!
     respond "Exp Panel: scanning your session logs for historical Exp This Week/Month/Year data..."
     nil
-  when /\*exp\s+ignore\s+(\S+)\s*\z/i
+  when /\A\*exp\s+ignore\s+(\S+)\s*\z/i
     key = Regexp.last_match(1).downcase
     unless (ExpPanel::ROW_KEYS.map(&:to_s) + ExpPanel::SPACER_KEYS).include?(key)
       respond "Exp Panel: unknown field '#{key}'"
       next(nil)
     end
     if ExpPanel.add_ignored!(key)
-      _respond(ExpPanel.build_dialog)
       respond "Exp Panel: hiding '#{key}'"
     else
       respond "Exp Panel: already hiding '#{key}'"
     end
     nil
-  when /\*exp\s+unignore\s+all\s*\z/i
+  when /\A\*exp\s+unignore\s+all\s*\z/i
     ExpPanel.unignore_all!
-    _respond(ExpPanel.build_dialog)
     respond "Exp Panel: no longer hiding anything"
     nil
-  when /\*exp\s+unignore\s+(\S+)\s*\z/i
+  when /\A\*exp\s+unignore\s+(\S+)\s*\z/i
     key = Regexp.last_match(1).downcase
     if ExpPanel.remove_ignored!(key)
-      _respond(ExpPanel.build_dialog)
       respond "Exp Panel: no longer hiding '#{key}'"
     else
       respond "Exp Panel: wasn't hiding '#{key}'"
     end
     nil
-  when /\*exp\s+ignored\s*\z/i
+  when /\A\*exp\s+ignored\s*\z/i
     if ExpPanel.ignored.empty?
       respond "Exp Panel: nothing hidden"
     else
       respond "Exp Panel hidden fields: #{ExpPanel.ignored.sort.join(', ')}"
     end
     nil
-  when /\*exp\s+tracked\s*\z/i
-    shown = ExpPanel::ROW_KEYS.map(&:to_s) - ExpPanel.ignored
+  when /\A\*exp\s+tracked\s*\z/i
+    shown = ExpPanel.display_values.keys.map(&:to_s)
     if shown.empty?
       respond "Exp Panel: nothing shown (everything hidden)"
     else
       respond "Exp Panel shown fields: #{shown.join(', ')}"
     end
     nil
-  when /\*exp\s+clearrpa\s*\z/i
+  when /\A\*exp\s+clearrpa\s*\z/i
     ExpPanel.data[:rpa] = false
-    _respond(ExpPanel.build_dialog)
     respond "Exp Panel: RPA indicator cleared"
     nil
-  when /\*exp\s+width\s+(\d+)\s*\z/i
+  when /\A\*exp\s+width\s+(\d+)\s*\z/i
     width = Regexp.last_match(1).to_i
     if ExpPanel.set_value_width!(width)
-      _respond(ExpPanel.build_dialog)
       respond "Exp Panel: value column width set to #{width} (mirrors *tm width in timers_sagapanel.lic -- enter the same number there for a matching look)"
     else
       respond "Exp Panel: width must be a positive number"
     end
     nil
-  when /\*exp\s+resource\s*\z/i
+  when /\A\*exp\s+resource\s*\z/i
     enabled = ExpPanel.set_resource_enabled!(!ExpPanel.resource_enabled)
-    _respond(ExpPanel.build_dialog)
     if enabled
       ExpPanel.request_resource_poll!
       respond "Exp Panel: profession resource display on -- polling..."
@@ -1493,14 +1573,27 @@ UpstreamHook.add(exp_upstream_hook_id, proc do |command|
       respond "Exp Panel: profession resource display off"
     end
     nil
-  when /\*exp\s+hidearrows\s*\z/i
+  when /\A\*exp\s+updates\s*\z/i
+    on = $exp_panel_pusher.toggle!
+    respond "Exp Panel: partial updates #{on ? 'ON (only changed entries are sent)' : 'OFF (whole panel redrawn each time)'}"
+    nil
+  when /\A\*exp\s+hidearrows\s*\z/i
     hidden = ExpPanel.toggle_hide_arrows!
-    _respond(ExpPanel.build_dialog)
     respond "Exp Panel: hide arrows #{hidden ? 'ON' : 'OFF'}"
     nil
-  when /\*exp\s+save\s*\z/i
+  when /\A\*exp\s+save\s*\z/i
     ExpPanel.save_all!
     respond "Exp Panel: current settings saved to lichwindows.yaml"
+    nil
+  else
+    command
+  end
+end
+
+UpstreamHook.add(exp_upstream_hook_id, proc do |command|
+  input = command.strip.sub(/\A<c>/i, '')
+  if input.match?(/\A\*exp(?:\s|\z)/i)
+    ExpPanel::COMMAND_QUEUE << input
     nil
   else
     command
@@ -1508,18 +1601,25 @@ UpstreamHook.add(exp_upstream_hook_id, proc do |command|
 end)
 
 _respond("<closeDialog id='ExpPanel'/><openDialog type='dynamic' id='ExpPanel' title='Experience' target='ExpPanel' scroll='manual' location='main' resident='true'><dialogData id='ExpPanel'></dialogData></openDialog>")
+$exp_panel_pusher.reset!
 # No active refresh here anymore -- build_dialog renders straight off
 # whatever was just restored from disk (Lumnis Stage/Fash'lo'nae/history),
 # so the panel shows real values immediately. The actual startup refresh
 # happens once, quietly, ~15s into the main loop below (STARTUP_REFRESH_
 # DELAY_SECONDS) instead of blocking script startup on it here.
-_respond(ExpPanel.build_dialog)
+$exp_panel_pusher.deliver(ExpPanel.build_dialog)
 
 before_dying do
-  ExpPanel.save_history!
   UpstreamHook.remove(exp_upstream_hook_id) rescue nil
   DownstreamHook.remove(exp_downstream_hook_id) rescue nil
-  _respond("<closeDialog id='ExpPanel'/>")
+  begin
+    ExpPanel.drain_game_updates!
+    ExpPanel.save_history!
+    ExpPanel.flush_lumnis_state!
+  ensure
+    _respond("<closeDialog id='ExpPanel'/>")
+    $exp_panel_pusher.reset!
+  end
 end
 
 echo "Exp Panel is active."
@@ -1531,66 +1631,77 @@ echo "Exp Panel is active."
 # unlike a manually-requested refresh) rather than firing immediately and
 # announcing itself every single time the script starts.
 STARTUP_REFRESH_DELAY_SECONDS = 15
-@exp_started_at = Time.now
+ACTIVE_REFRESH_SECONDS = 20 * 60
+REFRESH_RETRY_SECONDS = 60
+@exp_next_active_poll_at = Time.now + STARTUP_REFRESH_DELAY_SECONDS
 @exp_startup_refresh_done = false
+@exp_refresh_retry = false
 
-@exp_last_snapshot = ExpPanel.snapshot
+@exp_last_values = ExpPanel.display_values
+@exp_last_snapshot = ExpPanel.change_key(@exp_last_values)
 @exp_last_refresh_at = Time.now
-@exp_last_active_poll_at = Time.now
+@exp_last_lumnis_poll_at = Time.at(0)
 @exp_last_history_save_at = Time.now
 @exp_last_resource_poll_at = Time.at(0)
 
 loop do
-  if !@exp_startup_refresh_done && (Time.now - @exp_started_at) > STARTUP_REFRESH_DELAY_SECONDS
-    @exp_startup_refresh_done = true
-    ExpPanel.refresh_all!
-    @exp_last_active_poll_at = Time.now
-    _respond(ExpPanel.build_dialog)
-  elsif ExpPanel.manual_refresh_requested
-    ExpPanel.manual_refresh_requested = false
-    @exp_startup_refresh_done = true # covered by this manual one -- don't also fire the delayed startup refresh right after
-    ExpPanel.refresh_all!
-    @exp_last_active_poll_at = Time.now
-    _respond(ExpPanel.build_dialog)
-    respond "Exp Panel: refreshed"
-  elsif (Time.now - @exp_last_active_poll_at) > (20 * 60)
-    ExpPanel.refresh_all!
-    @exp_last_active_poll_at = Time.now
-  end
-
-  if ExpPanel.resource_enabled &&
-     (ExpPanel.resource_poll_requested || (Time.now - @exp_last_resource_poll_at) > ExpPanel::RESOURCE_POLL_SECONDS)
-    ExpPanel.resource_poll_requested = false
-    ExpPanel.refresh_resource!
-    @exp_last_resource_poll_at = Time.now
-  end
-
-  if ExpPanel.log_import_requested
-    ExpPanel.log_import_requested = false
-    result = ExpPanel.import_history_from_logs!
-    ExpPanel.save_history!
-    _respond(ExpPanel.build_dialog)
-    if result[:imported].zero?
-      respond "Exp Panel: no new/changed log files to import (#{result[:total]} already up to date)"
-    else
-      respond "Exp Panel: imported #{result[:imported]} of #{result[:total]} log file(s), " \
-              "added #{result[:gained].with_commas} exp to history"
+  begin
+    ExpPanel.drain_game_updates!
+    ExpPanel.reset_today_if_new_day!(Time.now)
+    unless ExpPanel::COMMAND_QUEUE.empty?
+      exp_command_handler.call(ExpPanel::COMMAND_QUEUE.pop(true))
     end
-  end
 
-  # Throttled -- record_exp_sample can flag history dirty on nearly every
-  # pulse, and save_history! itself no-ops when nothing changed, so this
-  # just caps how often that write actually hits disk.
-  if (Time.now - @exp_last_history_save_at) > 60
-    ExpPanel.save_history!
-    @exp_last_history_save_at = Time.now
-  end
+    manual = ExpPanel.manual_refresh_requested
+    if manual || Time.now >= @exp_next_active_poll_at
+      ExpPanel.manual_refresh_requested = false
+      @exp_startup_refresh_done = true
+      @exp_last_lumnis_poll_at = Time.now
+      @exp_next_active_poll_at = Time.now + ACTIVE_REFRESH_SECONDS
+      refreshed = ExpPanel.refresh_all!
+      @exp_refresh_retry = !refreshed && !@exp_refresh_retry
+      @exp_next_active_poll_at = Time.now + REFRESH_RETRY_SECONDS if @exp_refresh_retry
+      if manual
+        respond(refreshed ? "Exp Panel: refreshed" : "Exp Panel: a refresh reply was incomplete. Showing the last available data.")
+      end
+    elsif @exp_startup_refresh_done && ExpPanel.lumnis_refresh_requested && Time.now - @exp_last_lumnis_poll_at > 30
+      @exp_last_lumnis_poll_at = Time.now
+      ExpPanel.refresh_lumnis!
+    end
 
-  snapshot = ExpPanel.snapshot
-  if snapshot != @exp_last_snapshot || (Time.now - @exp_last_refresh_at) > 30.0
-    @exp_last_snapshot = snapshot
-    @exp_last_refresh_at = Time.now
-    _respond(ExpPanel.build_dialog)
+    if ExpPanel.resource_enabled &&
+       (ExpPanel.resource_poll_requested || (Time.now - @exp_last_resource_poll_at) > ExpPanel::RESOURCE_POLL_SECONDS)
+      ExpPanel.resource_poll_requested = false
+      @exp_last_resource_poll_at = Time.now
+      ExpPanel.refresh_resource!
+      ExpPanel.drain_game_updates!
+    end
+
+    if ExpPanel.log_import_requested
+      ExpPanel.log_import_requested = false
+      result = ExpPanel.import_history_from_logs!
+      ExpPanel.save_history!
+      respond "Exp Panel: imported #{result[:imported]} of #{result[:total]} log file(s), " \
+              "added #{result[:gained].with_commas} XP to history"
+    end
+
+    if (Time.now - @exp_last_history_save_at) > 60
+      @exp_last_history_save_at = Time.now
+      ExpPanel.save_history!
+    end
+
+    values = ExpPanel.display_values
+    snapshot = ExpPanel.change_key(values)
+    clocks_changed = Time.now - @exp_last_refresh_at >= 30 && values != @exp_last_values
+    if manual || snapshot != @exp_last_snapshot || clocks_changed
+      $exp_panel_pusher.deliver(ExpPanel.build_dialog(values))
+      @exp_last_snapshot = snapshot
+      @exp_last_values = values
+      @exp_last_refresh_at = Time.now
+    end
+    ExpPanel.flush_lumnis_state!
+  rescue StandardError => e
+    echo "Exp Panel: #{e.class}: #{e.message}"
   end
   sleep 1
 end

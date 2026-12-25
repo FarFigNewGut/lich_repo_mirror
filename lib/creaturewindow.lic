@@ -90,12 +90,26 @@
                                   tier and the current tierup vulnerability (if
                                   any); clicking the Tup value attempts that attack
                                   on the current target
+    *cwupdates                    - Toggle partial updates (only changed entries sent)
 
   Author: Claude Code(Creator and Feature Additions), Codex(Bug Fixes and Review), RuseofFools (Very Little)
   Required: Lich >= 5.20.0
   Tags: wrayth, saga, frontend, mod, window, target, creature, mob, bounty, advguild, avalon, wizard, gtk3
-  Version: 1.39.0
+  Version: 1.40.0
   Recently changed:
+    v1.40.0 (2026-12-13)
+      - Sends only the entries that changed instead of redrawing the whole window; *cwupdates turns it off.
+    v1.39.1 (2026-12-12)
+      - Gem bounty turn-in no longer picks jewelry or gear that only
+        mentions the gem (a ring set with a blue sapphire, an
+        "opalescent" cloak) or worn items; bounty names match whole words.
+      - A gem counts as sold only when the dealer pays for it, and an
+        item is never tried twice, so refused or failed sales no longer
+        end the turn-in early.
+      - Bounty turn-ins run on their own thread, so the window keeps
+        updating and shows "In progress..." while go2/zzherb/eloot run.
+      - The bounty-giver NPC is no longer replaced every second by any
+        guard or merchant in the room; it resets when a new task starts.
     v1.39.0 (2026-10-14)
       - Added the "panic" status icon (double exclamation) to the unicode and emoji icon sets.
     v1.38.0 (2026-10-12)
@@ -162,6 +176,125 @@
         instead of appended inline.
 =end
 
+require 'yaml'
+
+# Sends this panel's dialog the way the game updates its own vitals bars:
+# the whole dialog when its set of elements changes, otherwise only the
+# elements whose text changed, and nothing when nothing changed. A whole
+# redraw still goes out at least every FULL_SECONDS. With partial updates
+# off, every redraw is sent whole, as before. The on/off choice is kept per
+# script in data/panel_partial_updates.yaml.
+class CreatureWindowPusher
+  FULL_SECONDS = 60 unless const_defined?(:FULL_SECONDS, false)
+  TAG_RE = /<(?:label|link|progressBar|image|skin|cmdButton|radio|dropDownBox|upButton|downButton)\b[^>]*\/>/.freeze unless const_defined?(:TAG_RE, false)
+  SETTINGS_FILE = File.join(DATA_DIR, 'panel_partial_updates.yaml') unless const_defined?(:SETTINGS_FILE, false)
+
+  attr_reader :partial
+
+  def initialize(id, key)
+    @id = id
+    @key = key
+    @mutex = Mutex.new
+    @partial = self.class.saved_partial(key)
+    clear
+  end
+
+  def self.saved_partial(key)
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : nil
+    !(data.is_a?(Hash) && data[key] == false)
+  rescue StandardError
+    true
+  end
+
+  # The client's copy is gone (the dialog was opened or closed).
+  def reset!
+    @mutex.synchronize { clear }
+  end
+
+  def toggle!
+    @mutex.synchronize do
+      @partial = !@partial
+      clear
+    end
+    save
+    @partial
+  end
+
+  # Send +xml+, a whole <dialogData ... clear='t'> for this dialog, or
+  # only what changed since the last one sent.
+  def deliver(xml)
+    @mutex.synchronize do
+      out = compute(xml)
+      _respond(out) if out
+      out
+    end
+  end
+
+  # What to send for +xml+, or nil when the client already shows it.
+  def update(xml)
+    @mutex.synchronize { compute(xml) }
+  end
+
+  def compute(xml)
+    begin
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      fresh = @partial && now - @full_at < FULL_SECONDS
+      return nil if fresh && xml == @last
+
+      elements = @partial ? elements_of(xml) : nil
+      if fresh && elements && @elements && @elements.keys == elements.keys
+        changed = elements.reject { |id, tag| @elements[id] == tag }
+        @last = xml
+        @elements = elements
+        return changed.empty? ? nil : "<dialogData id='#{@id}'>#{changed.values.join}</dialogData>"
+      end
+
+      @last = xml
+      @elements = elements
+      @full_at = now
+      xml
+    end
+  end
+
+  # id => whole tag for each element, in order; nil (send it whole) if the
+  # dialog holds anything else, an element lacks an id, or an id repeats.
+  def elements_of(xml)
+    body = xml.to_s.strip
+    return nil unless body.start_with?("<dialogData id='#{@id}'") && body.end_with?('</dialogData>')
+
+    inner = body.sub(/\A<dialogData[^>]*>/, '').delete_suffix('</dialogData>')
+    return nil unless inner.gsub(TAG_RE, '').strip.empty?
+
+    out = {}
+    inner.scan(TAG_RE) do |tag|
+      id = tag[/\bid=['"]([^'"]*)['"]/, 1]
+      return nil if id.nil? || out.key?(id)
+
+      out[id] = tag
+    end
+    out
+  end
+
+  private
+
+  def clear
+    @last = nil
+    @elements = nil
+    @full_at = -FULL_SECONDS
+  end
+
+  def save
+    data = File.exist?(SETTINGS_FILE) ? YAML.safe_load(File.read(SETTINGS_FILE)) : {}
+    data = {} unless data.is_a?(Hash)
+    data[@key] = @partial
+    File.write(SETTINGS_FILE, data.to_yaml)
+  rescue StandardError => e
+    respond "#{@key}: could not save the partial updates setting (#{e.message})"
+  end
+end
+
+$creaturewindow_pusher = CreatureWindowPusher.new('CreatureWindow', 'creaturewindow')
+
 no_kill_all
 
 require 'yaml'
@@ -187,6 +320,13 @@ module CreatureWindow
   include Lich::Common if defined?(Lich::Common)
   BOUNTY_TURNIN_NPC_REGEX = /brother Barnstel|scarred Agarnil kris|healer|herbalist|merchant Kelph|famed baker Leaftoe|Akrash|old Mistress Lomara|dwarven clerk|dwarven guard|gem dealer|jeweler|Zirconia|town guard|Gate guard|Guard Corporal Rex|Guard Private Witlass|Corporal Sleetwood|sergeant|city guardsman|Guardsman|purser|Belle|furrier|Guild Taskmaster|sentry luthrek|fur trader Delosa|bramblefist|Halfwhistle|tavernkeeper|tavern|brindlestoat|Libram Greenleaf|Sparkfinger|Maraene|Bumbleberry|alchemist/i
   GEM_TURNIN_NPC_REGEX = /gem dealer|jeweler|brindlestoat|zirconia/i
+  # Gem dealer replies, from logs: a sale is "The jeweler X takes the yellow
+  # sapphire, gives it a careful examination and hands you 1,137 silver for
+  # it."; refusals include "not buying anything this valuable today" and
+  # "That's not quite my field".
+  GEM_SELL_PAID_REGEX = /hands you [\d,]+ silvers?/i
+  GEM_SELL_REPLY_REGEX = /hands you [\d,]+ silvers?|not buying anything|not quite my field|no use for|worthless|not interested|resell it again|What were you referring to|Sell what|I don't see/i
+  TURNIN_GET_REGEX = /You remove|You pick up|You grab|You retrieve|You take|You need a free hand|already holding|Get what|What were you referring to/i
   BLOCKED_GEMSHOP_ROOM_IDS = [3845].freeze
   BLOCKED_GEMSHOP_UIDS = [3201285].freeze
   BLOCKED_GEMSHOP_TITLES = /Etaenia's Jewels/i
@@ -1026,6 +1166,7 @@ end
 
 if Frontend.supports_room_window?
   _respond("<closeDialog id='CreatureWindow'/><openDialog type='dynamic' id='CreatureWindow' title='Creatures' target='CreatureWindow' resident='true'><dialogData id='CreatureWindow'></dialogData></openDialog>")
+  $creaturewindow_pusher.reset!
 end
 
 @cw_last_targets_snapshot = nil
@@ -1040,9 +1181,6 @@ end
 @cw_creature_sequence = {}
 @cw_creature_sequence_next = 1
 @cw_sequence_room_id = nil
-@cw_bounty_origin_room_id = Room.current.id
-@cw_bounty_origin_npc_id = nil
-@cw_bounty_origin_npc_noun = nil
 
 CreatureWindow::CMD_QUEUE = Queue.new unless defined?(CreatureWindow::CMD_QUEUE)
 CreatureWindow::TARGET_CMD_QUEUE = Queue.new unless defined?(CreatureWindow::TARGET_CMD_QUEUE)
@@ -2581,7 +2719,6 @@ end
 def CreatureWindow.refresh_bounty_ui
   CreatureWindow.parse_bounty_from_checkbounty
   CreatureWindow.request_redraw
-  @cw_last_bounty_check = Time.now
 end
 
 def CreatureWindow.ask_bounty_and_sync(npc, use_put: false, timeout: 1.5, interval: 0.15)
@@ -2910,6 +3047,23 @@ def CreatureWindow.capture_bounty_origin_context
   @cw_bounty_origin_npc_noun = npc.noun
 end
 
+# The main loop runs with a different self than these module methods, so it
+# must read and reset this state through them rather than through its own
+# @cw_bounty_origin_* (which were always nil there).
+def CreatureWindow.bounty_origin_npc_id
+  @cw_bounty_origin_npc_id
+end
+
+def CreatureWindow.reset_bounty_origin_context!(room_id = nil)
+  @cw_bounty_origin_room_id = room_id
+  @cw_bounty_origin_npc_id = nil
+  @cw_bounty_origin_npc_noun = nil
+end
+
+def CreatureWindow.onslaught_state
+  [@cw_onslaught_active, @cw_onslaught_location]
+end
+
 def CreatureWindow.capture_herb_origin_context
   @cw_bounty_origin_room_id ||= Room.current.id
   npc = CreatureWindow.find_healer_bounty_npc
@@ -3009,10 +3163,13 @@ def CreatureWindow.hand_in_herbs_to_npc(npc)
   return unless npc
 
   stalled_attempts = 0
+  # Container contents stay cached until the container is looked at again,
+  # so skip ids already handed over instead of trying to GET them again.
+  handed_ids = []
   loop do
     held_herb = CreatureWindow.held_herb_for_turnin
     unless held_herb
-      herb_item = CreatureWindow.herb_items_for_turnin.first
+      herb_item = CreatureWindow.herb_items_for_turnin.find { |i| !handed_ids.include?(i.id) }
       break unless herb_item
 
       result = dothistimeout("get ##{herb_item.id}", 4, /You remove|You pick up|You need a free hand|Get what|What were you referring to/i)
@@ -3030,14 +3187,18 @@ def CreatureWindow.hand_in_herbs_to_npc(npc)
     give_result = dothistimeout(
       "give ##{held_herb.id} to ##{npc.id}",
       6,
-      /I'll need \d+ more samples|finish my concoction|This looks perfect|What is it you're trying to give|moves out of your reach|You hand|accepts/i
+      /collected all the samples|completed your task|I'll need \d+ more samples?|This looks perfect|What is it you're trying to give|moves out of your reach|You hand|accepts/i
     )
     break if give_result.to_s =~ /What is it you're trying to give|moves out of your reach/i
-    break if give_result.to_s.match?(/finish my concoction|This looks perfect/i)
+    # Every accepted sample says "This looks perfect ... I'll need N more
+    # samples before I can finish my concoction", so only the final
+    # "collected all the samples" reply means the task is done.
+    break if give_result.to_s.match?(/collected all the samples|completed your task/i)
     still_held = find_item_in_hands_by_id(held_herb.id)
-    accepted = give_result.to_s.match?(/I'll need \d+ more samples|You hand|accepts/i)
+    accepted = give_result.to_s.match?(/I'll need \d+ more samples?|This looks perfect|You hand|accepts/i)
     if accepted || !still_held || item_stack_count(still_held) < before_count
       stalled_attempts = 0
+      handed_ids << held_herb.id unless still_held
     else
       stalled_attempts += 1
       if stalled_attempts >= 2
@@ -3138,20 +3299,40 @@ rescue StandardError
   item.to_s
 end
 
+# Singular and plural spellings of one word, so "sapphire" and "sapphires"
+# or "hide" and "hides" compare equal.
+def CreatureWindow.bounty_word_forms(word)
+  w = word.to_s.downcase
+  [w, w.sub(/es\z/, ""), w.sub(/s\z/, "")].reject(&:empty?).uniq
+end
+
+def CreatureWindow.bounty_words_equal?(a, b)
+  !(CreatureWindow.bounty_word_forms(a) & CreatureWindow.bounty_word_forms(b)).empty?
+end
+
+# True when every word of bounty_words appears as a whole word of text.
+# Whole words only: substring matching let "opal" match an "opalescent
+# cloak", "diamond" a "diamond-hilted dagger" and "blue sapphire" a
+# "blue-dyed sapphire-studded vest".
+def CreatureWindow.bounty_words_in_text?(text, bounty_words)
+  text_words = text.to_s.split(/[^\w'-]+/).reject(&:empty?)
+  bounty_words.to_s.split(/\s+/).all? do |token|
+    text_words.any? { |word| CreatureWindow.bounty_words_equal?(word, token) }
+  end
+end
+
 def CreatureWindow.item_matches_bounty_name?(item_name, bounty_name)
   normalized_item = CreatureWindow.normalize_bounty_item_name(item_name)
   normalized_bounty = CreatureWindow.normalize_bounty_item_name(bounty_name)
   return false if normalized_item.empty? || normalized_bounty.empty?
-  return true if normalized_item.include?(normalized_bounty) || normalized_bounty.include?(normalized_item)
 
   # Skin/material bounty descriptions often include a dropped adjective in inventory
   # (e.g. "niveous warg pelts" bounty vs "bundle of warg pelts" item).
   if (m = normalized_bounty.match(/\A\w+\s+(.+\b(?:pelt|pelts|skin|skins|scale|scales|plume|plumes|mane|manes|trunk|trunks|hide|hides)\b)\z/))
-    return true if normalized_item.include?(m[1])
+    return true if CreatureWindow.bounty_words_in_text?(normalized_item, m[1])
   end
 
-  bounty_tokens = normalized_bounty.split(/\s+/)
-  bounty_tokens.all? { |token| normalized_item.include?(token) }
+  CreatureWindow.bounty_words_in_text?(normalized_item, normalized_bounty)
 end
 
 def CreatureWindow.item_stack_count(item)
@@ -3175,13 +3356,40 @@ def CreatureWindow.item_stack_count(item)
   1
 end
 
+# Items inside containers, without the worn containers and gear themselves.
+# A worn item can't be handed over or sold, and GET on it fails.
+def CreatureWindow.turnin_candidate_items
+  worn_ids = GameObj.inv.to_a.compact.map(&:id)
+  CreatureWindow.collect_all_inv_items.reject { |i| worn_ids.include?(i.id) }
+end
+
+# The gem dealer buys "gems and jewelry", so a ring or barrette set with
+# the bounty gem would be sold for coin without counting toward the task.
+# A loose gem's noun is one of the bounty words ("sapphire" for "a blue
+# sapphire", "star" for "a star of Tamzyrr"); a ring's noun is "ring".
+def CreatureWindow.gem_item_matches_bounty?(item, gem_name)
+  return false if gem_name.to_s.strip.empty?
+
+  item_text = CreatureWindow.item_text_for_bounty_match(item)
+  return CreatureWindow.item_matches_bounty_name?(item_text, gem_name) if CreatureWindow.gem_item_container?(item)
+
+  item_type = item.respond_to?(:type) ? item.type.to_s : ""
+  return false if item_type =~ /\b(?:jewelry|clothing|armor|weapon)\b/ && item_type !~ /\bgem\b/
+
+  noun = item.respond_to?(:noun) ? item.noun.to_s.downcase.strip : ""
+  unless noun.empty?
+    bounty_words = CreatureWindow.normalize_bounty_item_name(gem_name).split(/\s+/)
+    return false unless bounty_words.any? { |word| CreatureWindow.bounty_words_equal?(noun, word) }
+  end
+
+  CreatureWindow.item_matches_bounty_name?(item_text, gem_name)
+end
+
 def CreatureWindow.gem_items_for_turnin
   gem_name = CreatureWindow.current_gem_name
   return [] if gem_name.empty?
 
-  CreatureWindow.collect_all_inv_items.select do |i|
-    CreatureWindow.item_matches_bounty_name?(CreatureWindow.item_text_for_bounty_match(i), gem_name)
-  end
+  CreatureWindow.turnin_candidate_items.select { |i| CreatureWindow.gem_item_matches_bounty?(i, gem_name) }
 end
 
 def CreatureWindow.gem_item_container?(item)
@@ -3204,7 +3412,7 @@ def CreatureWindow.loose_gem_in_hands(excluding_id: nil)
   hands.find do |item|
     next false if excluding_id && item.id == excluding_id
 
-    CreatureWindow.item_matches_bounty_name?(CreatureWindow.item_text_for_bounty_match(item), gem_name)
+    CreatureWindow.gem_item_matches_bounty?(item, gem_name)
   end
 end
 
@@ -3238,7 +3446,7 @@ def CreatureWindow.skin_items_for_turnin
   skin_name = CreatureWindow.current_skin_name
   return [] if skin_name.empty?
 
-  CreatureWindow.collect_all_inv_items.select { |i| CreatureWindow.item_matches_bounty_name?(i.name.to_s, skin_name) }
+  CreatureWindow.turnin_candidate_items.select { |i| CreatureWindow.item_matches_bounty_name?(i.name.to_s, skin_name) }
 end
 
 def CreatureWindow.skin_count_on_hand
@@ -3276,6 +3484,25 @@ def CreatureWindow.sell_skins_to_npc(npc)
   CreatureWindow.ask_bounty_and_sync(npc, use_put: true)
 end
 
+def CreatureWindow.sell_turnin_gem(item_id)
+  dothistimeout("sell ##{item_id}", 5, CreatureWindow::GEM_SELL_REPLY_REGEX).to_s.match?(CreatureWindow::GEM_SELL_PAID_REGEX)
+end
+
+def CreatureWindow.get_turnin_item(item_id)
+  result = dothistimeout("get ##{item_id}", 4, CreatureWindow::TURNIN_GET_REGEX)
+  if result.to_s =~ /need a free hand/i
+    CreatureWindow.prepare_turnin_hands
+    dothistimeout("get ##{item_id}", 4, CreatureWindow::TURNIN_GET_REGEX)
+  end
+  5.times do
+    held = CreatureWindow.find_item_in_hands_by_id(item_id)
+    return held if held
+
+    sleep 0.1
+  end
+  nil
+end
+
 def CreatureWindow.sell_gems_to_npc(npc)
   return unless npc
 
@@ -3283,27 +3510,47 @@ def CreatureWindow.sell_gems_to_npc(npc)
   target_count = 1 if target_count < 1
 
   sold_count = 0
+  # Container contents stay cached until the container is looked at again,
+  # so a sold or refused id can still be listed; never pick one twice.
+  tried_ids = []
   active_container_id = nil
   loop do
     break if sold_count >= target_count
 
     gem_item = active_container_id ? CreatureWindow.find_item_in_hands_by_id(active_container_id) : nil
-    gem_item ||= CreatureWindow.gem_items_for_turnin.first
+    gem_item ||= CreatureWindow.gem_items_for_turnin.find { |i| !tried_ids.include?(i.id) }
     break unless gem_item
 
     if CreatureWindow.gem_item_container?(gem_item)
       active_container_id = gem_item.id
       loose_gem = CreatureWindow.shake_gem_container_for_turnin(gem_item)
-      break unless loose_gem
+      unless loose_gem
+        # Empty, or nothing shook out: put it away and try the next source.
+        tried_ids << gem_item.id
+        active_container_id = nil
+        CreatureWindow.prepare_turnin_hands
+        next
+      end
 
-      fput "sell ##{loose_gem.id}"
-      sold_count += 1
+      if CreatureWindow.sell_turnin_gem(loose_gem.id)
+        sold_count += 1
+      else
+        respond "Creaturewindow: the gem dealer did not buy ##{loose_gem.id}; stopping."
+        CreatureWindow.prepare_turnin_hands
+        break
+      end
     else
       active_container_id = nil
+      tried_ids << gem_item.id
       stack_count = CreatureWindow.item_stack_count(gem_item)
-      fput "get ##{gem_item.id}"
-      fput "sell ##{gem_item.id}"
-      sold_count += [stack_count, 1].max
+      next unless CreatureWindow.get_turnin_item(gem_item.id)
+
+      if CreatureWindow.sell_turnin_gem(gem_item.id)
+        sold_count += [stack_count, 1].max
+      else
+        respond "Creaturewindow: the gem dealer did not buy ##{gem_item.id}."
+        CreatureWindow.prepare_turnin_hands
+      end
     end
   end
 
@@ -3716,7 +3963,7 @@ def CreatureWindow.push_creatures_to_window(targets, hazards = CreatureWindow.cu
   if CreatureWindow.custom_layout1
     output += CreatureWindow.build_custom_layout1(targets, hazards, dead_creatures)
     output += "</dialogData>"
-    _respond(output)
+    $creaturewindow_pusher.deliver(output)
     return
   end
 
@@ -4032,7 +4279,7 @@ def CreatureWindow.push_creatures_to_window(targets, hazards = CreatureWindow.cu
 
 
   output += "</dialogData>"
-  _respond(output)
+  $creaturewindow_pusher.deliver(output)
 end
 
 def CreatureWindow.targets_snapshot(targets, hazards = CreatureWindow.current_hazards || [])
@@ -4114,6 +4361,11 @@ UpstreamHook.add(upstream_hook_id, proc do |command|
   window_settings = CreatureWindow.load_window_settings
 
   case input
+  when /\A\*cwupdates\z/i
+    on = $creaturewindow_pusher.toggle!
+    respond "Creature window: partial updates #{on ? 'ON (only changed entries are sent)' : 'OFF (whole panel redrawn each time)'}"
+    CreatureWindow.request_redraw
+    nil
   when /\A\*cwbty\z/i
     CreatureWindow.display_bounty = !CreatureWindow.display_bounty
     window_settings["creaturewindow"]["display_bounty"] = CreatureWindow.display_bounty
@@ -4462,6 +4714,7 @@ end
 echo "Creaturewindow is active." if Frontend.supports_room_window?
 
 CreatureWindow.ensure_hp_tracking! if CreatureWindow.target_hp_mode != "off" || CreatureWindow.ucs_mode
+CreatureWindow.reset_bounty_origin_context!(Room.current.id)
 CreatureWindow.capture_bounty_origin_context
 CreatureWindow.parse_bounty_from_checkbounty
 @cw_last_bounty_signature = CreatureWindow.bounty_state_signature
@@ -4470,9 +4723,6 @@ CreatureWindow.parse_bounty_from_checkbounty
 # the very next main-loop pass instead of waiting a full
 # ONSLAUGHT_POLL_SECONDS after startup.
 @cw_last_onslaught_check ||= Time.at(0)
-@cw_onslaught_active = nil
-@cw_onslaught_location = nil
-@cw_onslaught_remaining = nil
 @cw_onslaught_next_at = nil
 CreatureWindow.test_mode = false
 @cw_test_targets = []
@@ -4493,6 +4743,18 @@ end
 
 next_snapshot_at = 0.0
 last_draw_at = -Float::INFINITY
+# Bounty turn-ins walk with go2 and run zzherb/eloot, which can take
+# minutes. They run on their own thread so the window keeps updating (and
+# shows "In progress...") meanwhile; one at a time.
+bounty_workflows = %w[
+  run_herb_bounty_workflow
+  run_gem_bounty_workflow
+  run_guild_bounty_workflow
+  run_guard_bounty_workflow
+  run_furrier_bounty_workflow
+  run_skin_bounty_workflow
+]
+workflow_thread = nil
 loop do
   now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   if now >= next_snapshot_at
@@ -4510,44 +4772,57 @@ loop do
   # - when you flip one of the toggles via commands -
   unless CreatureWindow::CMD_QUEUE.empty?
     cmd = CreatureWindow::CMD_QUEUE.pop
-    if cmd == "run_herb_bounty_workflow"
-      CreatureWindow.run_herb_bounty_workflow
-    elsif cmd == "run_gem_bounty_workflow"
-      CreatureWindow.run_gem_bounty_workflow
-    elsif cmd == "run_guild_bounty_workflow"
-      CreatureWindow.run_guild_bounty_workflow
-    elsif cmd == "run_guard_bounty_workflow"
-      CreatureWindow.run_guard_bounty_workflow
-    elsif cmd == "run_furrier_bounty_workflow"
-      CreatureWindow.run_furrier_bounty_workflow
-    elsif cmd == "run_skin_bounty_workflow"
-      CreatureWindow.run_skin_bounty_workflow
+    if bounty_workflows.include?(cmd)
+      if workflow_thread&.alive?
+        respond "Creaturewindow: a bounty turn-in is already running; wait for it to finish."
+      else
+        workflow_thread = Thread.new(cmd) do |method_name|
+          begin
+            CreatureWindow.public_send(method_name)
+          rescue StandardError => e
+            respond "Creaturewindow bounty workflow error: #{e.class} - #{e.message}"
+          ensure
+            CreatureWindow.request_redraw
+          end
+        end
+      end
     end
   end
 
+  # While a turn-in runs it owns the bounty state and the game connection:
+  # it refreshes the bounty itself, and a poll here would clear the parsed
+  # fields under it or slip "gem onslaught" between its commands.
+  workflow_busy = workflow_thread&.alive?
+  if workflow_thread && !workflow_busy
+    # Take the turn-in's bounty result as the new baseline, so the check
+    # below does not read it as a fresh task and drop the NPC it recorded.
+    workflow_thread = nil
+    @cw_last_bounty_signature = CreatureWindow.bounty_state_signature
+  end
+
   # - periodic bounty refresh -
-  if Time.now - @cw_last_bounty_check > CreatureWindow::BOUNTY_POLL_SECONDS
-    CreatureWindow.capture_bounty_origin_context if @cw_bounty_origin_npc_id.nil?
+  if !workflow_busy && Time.now - @cw_last_bounty_check > CreatureWindow::BOUNTY_POLL_SECONDS
     previous_signature = @cw_last_bounty_signature
     CreatureWindow.parse_bounty_from_checkbounty
     current_signature = CreatureWindow.bounty_state_signature
     if current_signature != previous_signature
+      # A new kind of task: whoever gave it is the NPC to report back to,
+      # so drop the old one and take it from this room.
+      CreatureWindow.reset_bounty_origin_context!(Room.current.id) if current_signature.first != previous_signature&.first
       CreatureWindow.request_redraw
       @cw_last_bounty_signature = current_signature
     end
+    CreatureWindow.capture_bounty_origin_context if CreatureWindow.bounty_origin_npc_id.nil?
     @cw_last_bounty_check = Time.now
   end
 
   # - periodic gem onslaught refresh -- independent of *cwcustom1, only
   #   gated on *cwonslaught timer itself, so it works whether or not
   #   *cwcustom1 is on -
-  if CreatureWindow.onslaught_timer_enabled && (Time.now - @cw_last_onslaught_check > CreatureWindow::ONSLAUGHT_POLL_SECONDS)
-    before_active = @cw_onslaught_active
-    before_location = @cw_onslaught_location
+  if !workflow_busy && CreatureWindow.onslaught_timer_enabled && (Time.now - @cw_last_onslaught_check > CreatureWindow::ONSLAUGHT_POLL_SECONDS)
+    before_state = CreatureWindow.onslaught_state
     CreatureWindow.refresh_onslaught!
-    if @cw_onslaught_active != before_active || @cw_onslaught_location != before_location
-      CreatureWindow.request_redraw
-    end
+    CreatureWindow.request_redraw if CreatureWindow.onslaught_state != before_state
     @cw_last_onslaught_check = Time.now
   end
 

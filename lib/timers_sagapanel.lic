@@ -66,15 +66,17 @@
     *tm unignore all            - Un-hide all entries.
     *tm untrack <name or #>     - Stop watching a spell.
     *tm untrack all             - Stop watching all spells.
+    *tm updates                 - Toggle partial updates (only changed rows sent).
     *tm width <N>               - Set the duration column width.
     *tm zelnorn <#>             - Set a flat Zelnorn-style bAS/pAS bonus.
 
   Author: Claude Code(Creator and Feature Additions), Codex(Bug Fixes and Review), RuseofFools (Very Little)
   Required: Lich >= 5.20.0
   Tags: saga, frontend, mod, window, spells, buffs, debuffs, cooldowns, timers
-  Version: 1.25
+  Version: 1.26
 
   Recently changed:
+    v1.26 (2026-12-13) - Sends only the rows that changed each tick instead of redrawing the whole panel; *tm updates turns it off.
     v1.25 (2026-10-14) - Rage Armor row now shows its live running AS bonus inline, e.g. "R Armor (+25 AS)".
     v1.24 (2026-10-08) - Added *tm help / *tm ? to echo the full command
       list to Story, so it doesn't require opening the script file.
@@ -96,6 +98,40 @@ no_kill_all
 require 'yaml'
 
 module Timers
+  # Spell[] scans the whole spell list up to three times, building a regex for
+  # every spell, whenever a name is not an exact spell name -- which is most
+  # buffs, debuffs and cooldowns. Timers looks names up every second, so that
+  # alone kept a CPU core half busy. Remember every answer, misses included;
+  # the cache resets if Lich reloads its spell list (new Spell objects).
+  @spell_cache = {}
+  @spell_cache_list_id = nil
+  @spell_cache_stats = { hits: 0, misses: 0, resets: 0, recent: [] }
+
+  # Read by ;threadcpu to confirm the cache is doing its job.
+  def self.spell_cache_stats
+    @spell_cache_stats.merge(size: @spell_cache.size)
+  end
+
+  def self.spell_lookup(val)
+    return Spell[val] if val.nil? || val.is_a?(Spell)
+    list = Spell.list
+    list_id = [list.size, list.first.object_id]
+    if list_id != @spell_cache_list_id || @spell_cache.size > 5000
+      @spell_cache = {}
+      @spell_cache_list_id = list_id
+      @spell_cache_stats[:resets] += 1
+    end
+    key = val.is_a?(String) ? val.dup.freeze : val
+    if @spell_cache.key?(key)
+      @spell_cache_stats[:hits] += 1
+      return @spell_cache[key]
+    end
+    @spell_cache_stats[:misses] += 1
+    recent = @spell_cache_stats[:recent]
+    recent.shift if recent.size >= 8
+    recent << key
+    @spell_cache[key] = Spell[val]
+  end
   extend self
   include Lich::Common if defined?(Lich::Common)
 
@@ -344,7 +380,8 @@ module Timers
       "invoker_enabled"  => true,
       "duration_position" => "right",
       "duration_format"   => "native",
-      "abbr_mode"          => false
+      "abbr_mode"          => false,
+      "partial_updates"    => true
     }
   }
   TRANDEST_MAX_RANK = 10
@@ -354,7 +391,7 @@ module Timers
                   :category_headers, :cat_offense, :cat_defense, :cat_both, :show_bonuses, :manual_bonuses,
                   :weapon_enchant, :show_totals, :show_bars, :zelnorn_bonus, :gemstones, :duration_width,
                   :mystic_tattoo, :hide_arrows, :trandest_rank, :invoker_enabled,
-                  :duration_position, :duration_format, :abbr_mode
+                  :duration_position, :duration_format, :abbr_mode, :partial_updates
   end
 
   # DURATION_ICON_GAP mirrors the existing 2px gap already baked into
@@ -460,6 +497,7 @@ module Timers
     width = settings_hash["timers"]["duration_width"].to_i
     settings_hash["timers"]["duration_width"] = width.positive? ? width : Timers::DEFAULT_DURATION_WIDTH
     settings_hash["timers"]["hide_arrows"] = !!settings_hash["timers"]["hide_arrows"]
+    settings_hash["timers"]["partial_updates"] = settings_hash["timers"]["partial_updates"] != false
     trandest = settings_hash["timers"]["trandest_rank"].to_i
     settings_hash["timers"]["trandest_rank"] = trandest.clamp(0, Timers::TRANDEST_MAX_RANK)
     settings_hash["timers"]["invoker_enabled"] = !!settings_hash["timers"]["invoker_enabled"]
@@ -577,6 +615,17 @@ module Timers
     name
   end
 
+  # *tm updates -- partial updates (default ON) send only the rows whose
+  # text changed, the way the game updates its own vitals bars. OFF goes
+  # back to redrawing the whole panel every time.
+  def self.toggle_partial_updates!
+    settings = load_window_settings
+    self.partial_updates = !partial_updates
+    settings["timers"]["partial_updates"] = partial_updates
+    save_window_settings(settings)
+    partial_updates
+  end
+
   # *tm hidearrows -- mirrors exp_sagapanel.lic's *exp hidearrows exactly:
   # suppresses every red hide-triangle link (missing-spell untrack, row
   # ignore, totals ignore) without touching what those triangles would
@@ -685,6 +734,7 @@ module Timers
     settings["timers"]["duration_position"] = duration_position
     settings["timers"]["duration_format"] = duration_format
     settings["timers"]["abbr_mode"] = abbr_mode
+    settings["timers"]["partial_updates"] = partial_updates
     save_window_settings(settings)
   end
 
@@ -811,10 +861,10 @@ module Timers
     end
     case name_display
     when "number"
-      spell = Spell[name]
+      spell = Timers.spell_lookup(name)
       spell ? spell.num.to_s : base
     when "both"
-      spell = Spell[name]
+      spell = Timers.spell_lookup(name)
       spell ? "#{spell.num} #{base}" : base
     else
       base
@@ -926,7 +976,7 @@ module Timers
   def self.known_entry_names
     names = NORMAL_CATEGORIES.flat_map { |c| Timers.raw_category_entries(c).map { |name, _d, _s| name } }
     names += manual_bonuses.keys
-    names += tracked.filter_map { |n| Spell[n]&.name }
+    names += tracked.filter_map { |n| Timers.spell_lookup(n)&.name }
     names.compact.uniq
   rescue StandardError
     []
@@ -1323,7 +1373,7 @@ module Timers
 
     return "#{Timers.rage_bonus} pAS" if name == "Rage Armor" && Timers.rage_bonus.positive?
 
-    spell = Spell[name]
+    spell = Timers.spell_lookup(name)
     return nil unless spell
 
     # Patron's Blessing (1611) reports its bonus as Combat Maneuvers, but
@@ -1991,7 +2041,7 @@ module Timers
     # Society either.
     return nil if name == "Rage Armor"
 
-    spell = Spell[name]
+    spell = Timers.spell_lookup(name)
     return nil unless spell
 
     circle = Timers.circle_num(spell.num)
@@ -2076,7 +2126,7 @@ module Timers
   # (most buffs/debuffs aren't) -- callers group those under their own
   # "Other" bucket rather than skipping them.
   def self.circle_name(name_or_num)
-    spell = Spell[name_or_num]
+    spell = Timers.spell_lookup(name_or_num)
     return nil unless spell
 
     Lich::Gemstone::Spells.get_circle_name(circle_num(spell.num))
@@ -2092,7 +2142,7 @@ module Timers
   def self.group_by_circle(entries)
     buckets = Hash.new { |h, k| h[k] = [] }
     entries.each do |name, duration, secs|
-      spell = Spell[name]
+      spell = Timers.spell_lookup(name)
       key = spell ? circle_num(spell.num) : :other
       buckets[key] << [name, duration, secs]
     end
@@ -2223,7 +2273,7 @@ module Timers
     if category == :spells
       claimed = Timers.other_category_names
       Spell.active.map(&:name).reject do |name|
-        claimed.include?(Timers.key(name)) || SPELL_COOLDOWN_NUMBERS.include?(Spell[name]&.num.to_i)
+        claimed.include?(Timers.key(name)) || SPELL_COOLDOWN_NUMBERS.include?(Timers.spell_lookup(name)&.num.to_i)
       end
     else
       registry = case category
@@ -2236,7 +2286,7 @@ module Timers
       names = registry.to_h.keys.select { |name| name.is_a?(String) }
       if category == :cooldowns
         SPELL_COOLDOWN_NUMBERS.each do |num|
-          spell = Spell[num]
+          spell = Timers.spell_lookup(num)
           names << spell.name if spell&.active? && spell.name
         end
       end
@@ -2274,7 +2324,7 @@ module Timers
     added = 0
     CATEGORY_ORDER.each do |category|
       active_names(category).each do |name|
-        spell = Spell[name]
+        spell = Timers.spell_lookup(name)
         next unless spell
 
         added += 1 if track!(spell)
@@ -2384,7 +2434,7 @@ module Timers
 
       if category == :cooldowns
         SPELL_COOLDOWN_NUMBERS.each do |num|
-          spell = Spell[num]
+          spell = Timers.spell_lookup(num)
           next unless spell&.active?
           next if entries.any? { |name, _duration, _seconds| name == spell.name }
 
@@ -2472,7 +2522,7 @@ module Timers
   # dialog hasn't been (re)opened.
   def self.missing_entries
     tracked.map do |num|
-      spell = Spell[num]
+      spell = Timers.spell_lookup(num)
       next nil unless spell
       next nil if spell.active?
       # spell.active? alone isn't reliable for a tracked stance whose
@@ -2755,6 +2805,53 @@ module Timers
     []
   end
 
+  # A whole redraw at least this often, so a missed partial update cannot
+  # leave the panel wrong for long.
+  FULL_REDRAW_SECONDS = 60
+
+  # id => whole tag for every element of a built dialog, in order; nil if
+  # any tag lacks an id or an id repeats, which forces a full redraw.
+  def self.dialog_elements(dialog)
+    tag_re = /<(?:label|link|progressBar|image|skin)\b[^>]*\/>/
+    inner = dialog.to_s.strip.sub(/\A<dialogData[^>]*>/, '').delete_suffix('</dialogData>')
+    return nil unless inner.gsub(tag_re, '').strip.empty?
+
+    elements = {}
+    inner.scan(tag_re) do |tag|
+      id = tag[/\bid='([^']*)'/, 1]
+      return nil if id.nil? || elements.key?(id)
+
+      elements[id] = tag
+    end
+    elements
+  end
+
+  # Send the panel. With partial updates on, a panel whose rows are the
+  # same as last time gets only the elements that changed (a countdown
+  # ticking, a bar moving); a new or ended row, a *tm command (force) or
+  # FULL_REDRAW_SECONDS since the last whole redraw sends it all.
+  def self.push(force: false)
+    in_pass { (@push_mutex ||= Mutex.new).synchronize { push_locked(force) } }
+  end
+
+  # Build and send under one lock, so two threads cannot send their
+  # updates out of order.
+  def self.push_locked(force)
+    full = build_dialog
+    elements = partial_updates ? dialog_elements(full) : nil
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    if !force && elements && @pushed_elements && @pushed_elements.keys == elements.keys &&
+       now - @full_pushed_at.to_f < FULL_REDRAW_SECONDS
+      changed = elements.reject { |id, tag| @pushed_elements[id] == tag }
+      @pushed_elements = elements
+      _respond("<dialogData id='Timers'>#{changed.values.join}</dialogData>") unless changed.empty?
+    else
+      @pushed_elements = elements
+      @full_pushed_at = now
+      _respond(full)
+    end
+  end
+
   def self.build_dialog
     out = String.new("<dialogData id='Timers' clear='t'>")
     top = 0
@@ -2808,7 +2905,7 @@ module Timers
     render_missing.call if Timers.missing_position == "top"
 
     render_row = lambda do |category, name, duration, secs, row_id|
-      spell = Spell[name]
+      spell = Timers.spell_lookup(name)
       track_cmd = if spell && (Timers.macros.key?(spell.num.to_i) || Timers.default_action_spell?(spell.num))
                     "*tm run #{spell.num}"
                   else
@@ -2819,7 +2916,7 @@ module Timers
       # purpose) -- each row resolves its own, zombie/troll/vampire
       # depending on which of the 3 societies that spell belongs to.
       row_icon = if category == :society
-                   spell = Spell[name]
+                   spell = Timers.spell_lookup(name)
                    (spell && Timers::SOCIETY_ICONS[Timers.circle_num(spell.num)]) || Timers::SOCIETY_HEADER_ICON
                  else
                    Timers::CATEGORY_ICONS[category]
@@ -2918,6 +3015,48 @@ module Timers
     out << "</dialogData>"
     out
   end
+
+  # One pass of the panel (the half-second snapshot plus the redraw that
+  # may follow it) used to ask for the same lists many times over: every
+  # Offense/Defense/Both/Society bucket rebuilt the Spells, Buffs and
+  # Debuffs lists, each Spells list scanned the whole spell list, and the
+  # totals re-ran every spell's bonus formulas once per spell circle.
+  # Inside Timers.in_pass each of the methods below works out its answer
+  # once and hands back the same result for the rest of the pass. Outside
+  # a pass (the *tm commands) they run as before.
+  def self.in_pass
+    return yield if Thread.current[:timers_pass]
+
+    Thread.current[:timers_pass] = {}
+    begin
+      yield
+    ensure
+      Thread.current[:timers_pass] = nil
+    end
+  end
+
+  def self.pass_memo(*key)
+    pass = Thread.current[:timers_pass]
+    return yield unless pass
+    return pass[key] if pass.key?(key)
+
+    pass[key] = yield
+  end
+
+  PASS_MEMO_METHODS = %i[
+    raw_category_entries other_category_names classify_entry bonus_summary
+    bonus_totals missing_entries casting_strength_contributions
+    character_bonus_contributions indefinite_dialog_entries
+  ].freeze
+
+  module PassMemo
+    Timers::PASS_MEMO_METHODS.each do |name|
+      define_method(name) do |*args|
+        Timers.pass_memo(name, *args) { super(*args) }
+      end
+    end
+  end
+  singleton_class.prepend(PassMemo)
 end
 
 @tm_settings = Timers.load_window_settings
@@ -2942,6 +3081,7 @@ Timers.gemstones = @tm_settings["timers"]["gemstones"]
 Timers.mystic_tattoo = @tm_settings["timers"]["mystic_tattoo"]
 Timers.duration_width = @tm_settings["timers"]["duration_width"]
 Timers.hide_arrows = @tm_settings["timers"]["hide_arrows"]
+Timers.partial_updates = @tm_settings["timers"]["partial_updates"] != false
 Timers.trandest_rank = @tm_settings["timers"]["trandest_rank"]
 Timers.invoker_enabled = @tm_settings["timers"]["invoker_enabled"]
 Timers.duration_position = @tm_settings["timers"]["duration_position"]
@@ -3028,21 +3168,22 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
       "*tm unignore all            - Un-hide all entries.",
       "*tm untrack <name or #>     - Stop watching a spell.",
       "*tm untrack all             - Stop watching all spells.",
+      "*tm updates                 - Toggle partial updates (only changed rows sent).",
       "*tm width <N>               - Set the duration column width.",
       "*tm zelnorn <#>             - Set a flat Zelnorn-style bAS/pAS bonus."
     ].each { |l| respond "  #{l}" }
     nil
   elsif command.strip =~ /\*tm\s+track\s+all\b/i
     added = Timers.track_all!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: added #{added} new spell(s) to the watch list"
     nil
   elsif command.strip =~ /\*tm\s+track\s+(.+?)\s*\z/i
     requested = Regexp.last_match(1)
-    spell = Spell[requested]
+    spell = Timers.spell_lookup(requested)
     if spell
       if Timers.track!(spell)
-        _respond(Timers.build_dialog)
+        Timers.push(force: true)
         respond "Timers now watching: #{spell.name} (#{spell.num})"
       else
         respond "Timers: already watching #{spell.name} (#{spell.num})"
@@ -3053,7 +3194,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+untrack\s+all\b/i
     Timers.untrack_all!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: no longer watching anything"
     nil
   elsif command.strip =~ /\*tm\s+stop\b/i
@@ -3067,10 +3208,10 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+untrack\s+(.+?)\s*\z/i
     requested = Regexp.last_match(1)
-    spell = Spell[requested]
+    spell = Timers.spell_lookup(requested)
     num = spell ? spell.num : requested.to_i
     if Timers.untrack!(num)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: no longer watching ##{num}"
     else
       respond "Timers: wasn't watching ##{num}"
@@ -3085,7 +3226,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
       by_circle.keys.sort.each do |circle|
         respond "  #{Lich::Gemstone::Spells.get_circle_name(circle)}:"
         by_circle[circle].each do |num|
-          spell = Spell[num]
+          spell = Timers.spell_lookup(num)
           respond "    #{num} #{spell ? spell.name : '(unknown)'}"
         end
       end
@@ -3095,12 +3236,12 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     category = Regexp.last_match(1).downcase.to_sym
     added = 0
     Timers.active_names(category).each do |name|
-      spell = Spell[name]
+      spell = Timers.spell_lookup(name)
       next unless spell
 
       added += 1 if Timers.track!(spell)
     end
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: added #{added} new spell(s) from #{category} to the watch list"
     nil
   elsif command.strip =~ /\*tm\s+ignore\s+(.+?)\s*\z/i
@@ -3108,10 +3249,10 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     # Resolve a spell number (or fuzzy name) to its real name first --
     # ignoring the literal string "1605" does nothing, since category
     # entries are matched by name text, never by number.
-    spell = Spell[requested]
+    spell = Timers.spell_lookup(requested)
     name = spell ? spell.name : requested
     if Timers.add_ignored!(name)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: hiding '#{name}'"
     else
       respond "Timers: already hiding '#{name}'"
@@ -3119,15 +3260,15 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+unignore\s+all\b/i
     Timers.unignore_all!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: no longer hiding anything"
     nil
   elsif command.strip =~ /\*tm\s+unignore\s+(.+?)\s*\z/i
     requested = Regexp.last_match(1)
-    spell = Spell[requested]
+    spell = Timers.spell_lookup(requested)
     name = spell ? spell.name : requested
     if Timers.remove_ignored!(name)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: no longer hiding '#{name}'"
     else
       respond "Timers: wasn't hiding '#{name}'"
@@ -3141,7 +3282,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
       resolved = []
       unresolved = []
       Timers.ignored.sort.each do |key|
-        spell = Spell[key]
+        spell = Timers.spell_lookup(key)
         spell ? resolved << spell : unresolved << key
       end
       by_circle = resolved.group_by { |spell| Timers.circle_num(spell.num) }
@@ -3158,31 +3299,31 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+missing\s+(top|bottom)\b/i
     position = Regexp.last_match(1).downcase
     Timers.set_missing_position!(position)
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: Missing Spells now shown at the #{position}"
     nil
   elsif command.strip =~ /\*tm\s+(left|right)\b/i
     position = Regexp.last_match(1).downcase
     Timers.set_duration_position!(position)
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: duration now shown on the #{position} (#{position == 'left' ? 'in front of the icon' : 'after the name'})"
     nil
   elsif command.strip =~ /\*tm\s+time\b/i
     format = Timers.cycle_duration_format!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     label = format == "compact" ? "compact (single unit, e.g. 45m/12h)" : "native (h:mm:ss)"
     respond "Timers: duration format is now #{label}"
     nil
   elsif command.strip =~ /\*tm\s+sort\s+(az|za|dhigh|dlow)\b/i
     mode = { "az" => "name_asc", "za" => "name_desc", "dhigh" => "duration_desc", "dlow" => "duration_asc" }[Regexp.last_match(1).downcase]
     Timers.set_sort_mode!(mode)
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: sort order is now #{mode}"
     nil
   elsif command.strip =~ /\*tm\s+display\s+(name|number|both)\b/i
     mode = Regexp.last_match(1).downcase
     Timers.set_name_display!(mode)
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: name display is now #{mode}"
     nil
   elsif command.strip =~ /\*tm\s+mystictattoo\s*\z/i
@@ -3200,7 +3341,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+mystictattoo\s+clear\s*\z/i
     Timers.clear_mystic_tattoo!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: cleared Mystic Tattoo stat and skill"
     nil
   elsif command.strip =~ /\*tm\s+mystictattoo\s+(.+?)\s*\z/i
@@ -3215,7 +3356,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
       end
 
     if stat_bonus && Timers.set_mystic_tattoo!(stat_bonus, stat_name, skill_bonus, skill_name)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: Mystic Tattoo set to #{Timers.mystic_tattoo_stat_value} #{Timers.mystic_tattoo_stat}, #{Timers.mystic_tattoo_skill_bonus} #{Timers.mystic_tattoo_skill}"
     else
       respond "Timers: invalid Mystic Tattoo bonus, stat, or skill"
@@ -3226,27 +3367,27 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+pheaders\b/i
     enabled = Timers.toggle_panel_headers!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: spell circle headers in panel: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+headers\b/i
     enabled = Timers.toggle_category_headers!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: category headers in panel: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+bonuses\b/i
     enabled = Timers.toggle_bonuses!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: bonus sub-line under each entry: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+totals\b/i
     enabled = Timers.toggle_totals!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: totals section at the bottom of the panel: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+bars\b/i
     enabled = Timers.toggle_bars!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: progress bars in place of name/duration: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+totalscheck\b/i
@@ -3272,7 +3413,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
 
     if name && text && !text.to_s.empty?
       Timers.set_manual_bonus!(name, text)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: bonus for '#{name}' set to: #{text} (stored under key '#{Timers.key(name)}')"
     else
       respond "Timers: could not tell where the name ends and the bonus text begins."
@@ -3284,7 +3425,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+clear\s*bonus\s+(.+?)\s*\z/i
     name = Regexp.last_match(1)
     if Timers.clear_manual_bonus!(name)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: cleared the pinned bonus for '#{name}'"
     else
       respond "Timers: no pinned bonus was set for '#{name}'"
@@ -3292,12 +3433,12 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     nil
   elsif command.strip =~ /\*tm\s+enchant\s+(\d+)\s*\z/i
     value = Timers.set_weapon_enchant!(Regexp.last_match(1))
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: weapon total enchant set to #{value} (Item Supercharger now shows Phys AS +#{value / 2})"
     nil
   elsif command.strip =~ /\*tm\s+zelnorn\s+(\d+)\s*\z/i
     value = Timers.set_zelnorn_bonus!(Regexp.last_match(1))
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: Zelnorn set bonus set to +#{value} bAS and +#{value} pAS in Grand Totals"
     nil
   elsif command.strip =~ /\*tm\s+gemstones?\s*\z/i
@@ -3311,7 +3452,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+cleargemstone\s+(.+?)\s*\z/i
     name = Regexp.last_match(1)
     if Timers.clear_gemstone!(name)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: cleared gemstone '#{name}'"
     else
       respond "Timers: no gemstone named '#{name}' was set"
@@ -3320,7 +3461,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+gemstone\s+(.+?)\s+([+-]?\d+.*)\z/i
     name, text = Regexp.last_match(1), Regexp.last_match(2)
     Timers.set_gemstone!(name, text)
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: gemstone '#{name}' set to: #{text} (added to Grand Totals)"
     nil
   elsif command.strip =~ /\*tm\s+gemstone\b/i
@@ -3340,7 +3481,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
       enabled = Timers.toggle_cat_both!
       label = "Both"
     end
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: #{label} category: #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+run\s+(\d+)\b/i
@@ -3354,7 +3495,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+clearmacro\s+(\d+)\b/i
     num = Regexp.last_match(1).to_i
     if Timers.remove_macro!(num)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: removed macro for ##{num}"
     else
       respond "Timers: no macro registered for ##{num}"
@@ -3366,7 +3507,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     else
       respond "Timers macros:"
       Timers.macros.keys.sort.each do |num|
-        spell = Spell[num]
+        spell = Timers.spell_lookup(num)
         respond "  #{num} #{spell ? spell.name : '(unknown)'}: #{Timers.macros[num]}"
       end
     end
@@ -3374,31 +3515,36 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
   elsif command.strip =~ /\*tm\s+width\s+(\d+)\s*\z/i
     width = Regexp.last_match(1).to_i
     if Timers.set_duration_width!(width)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: duration column width set to #{width} (mirrors *exp width in exp_sagapanel.lic -- enter the same number there for a matching look)"
     else
       respond "Timers: width must be a positive number"
     end
     nil
+  elsif command.strip =~ /\*tm\s+updates\b/i
+    partial = Timers.toggle_partial_updates!
+    Timers.push(force: true)
+    respond "Timers: partial updates #{partial ? 'ON (only changed rows are sent)' : 'OFF (whole panel redrawn each time)'}"
+    nil
   elsif command.strip =~ /\*tm\s+hidearrows\b/i
     hidden = Timers.toggle_hide_arrows!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: hide arrows #{hidden ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+abbr\b/i
     abbr = Timers.toggle_abbr!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: name abbreviation #{abbr ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+invoker\b/i
     enabled = Timers.toggle_invoker!
-    _respond(Timers.build_dialog)
+    Timers.push(force: true)
     respond "Timers: Invoker row #{enabled ? 'ON' : 'OFF'}"
     nil
   elsif command.strip =~ /\*tm\s+trandest\s+(\d+)\s*\z/i
     rank = Regexp.last_match(1).to_i
     if Timers.set_trandest_rank!(rank)
-      _respond(Timers.build_dialog)
+      Timers.push(force: true)
       respond "Timers: Transcend Destiny rank set to #{rank} (phantom level #{Lich::Gemstone::Stats.level.to_i + rank} for Casting Strength)"
     else
       respond "Timers: Transcend Destiny rank must be 0-#{Timers::TRANDEST_MAX_RANK}"
@@ -3412,8 +3558,8 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
     num = Regexp.last_match(1).to_i
     chain = Regexp.last_match(2).strip
     Timers.set_macro!(num, chain)
-    _respond(Timers.build_dialog)
-    spell = Spell[num]
+    Timers.push(force: true)
+    spell = Timers.spell_lookup(num)
     respond "Timers: macro set for ##{num}#{spell ? " (#{spell.name})" : ''}: #{chain}"
     nil
   else
@@ -3422,7 +3568,7 @@ UpstreamHook.add(tm_upstream_hook_id, proc do |command|
 end)
 
 _respond("<closeDialog id='Timers'/><openDialog type='dynamic' id='Timers' title='Timers' target='Timers' scroll='manual' location='main' resident='true'><dialogData id='Timers'></dialogData></openDialog>")
-_respond(Timers.build_dialog)
+Timers.push(force: true)
 
 before_dying do
   UpstreamHook.remove(tm_upstream_hook_id) rescue nil
@@ -3436,11 +3582,13 @@ echo "Timers is active."
 @tm_last_refresh_at = Time.now
 
 loop do
-  snapshot = Timers.snapshot
-  if snapshot != @tm_last_snapshot || (Time.now - @tm_last_refresh_at) > 5.0
-    @tm_last_snapshot = snapshot
-    @tm_last_refresh_at = Time.now
-    _respond(Timers.build_dialog)
+  Timers.in_pass do
+    snapshot = Timers.snapshot
+    if snapshot != @tm_last_snapshot || (Time.now - @tm_last_refresh_at) > 5.0
+      @tm_last_snapshot = snapshot
+      @tm_last_refresh_at = Time.now
+      Timers.push
+    end
   end
   sleep 0.5
 end
