@@ -43,7 +43,7 @@
 
 
 -----------------------------------------------------------------------
-	   OSACombat Version: 4.3.28 (December 19, 2026)
+	   OSACombat Version: 4.3.29 (December 24, 2026)
 	
 	   Usage:
 	   
@@ -137,11 +137,15 @@
                          and their room recorded; osacombat disarm (with or without ;) shows it.
      December 14, 2026 - Stealth disabler spells are cast open ("incant 609 open") so they hit the whole room
                          instead of a single target. Light (205) and Symbol of Sleep are cast as before.
-     December 19, 2026 - New attacks Divine Incarnation: Smite and Onslaught (1650), gated like Zeal; each waits out RT,
-                         takes the attack stance, sends incarnate smite <target> / onslaught, then returns to defending.
-                         Zeal, Steely Resolve and the Hallowed Reprisal / Ardent Plea standards no longer demand an
-                         enemy themselves. Sanctify Right/Left Hand (330) Buff entries replace the old startup
-                         checkboxes: after gird, skip if LOOK shows the holy aura, else prep 330 and evoke it.
+     December 19, 2026 - New attacks Divine Incarnation: Smite and Onslaught (1650); Zeal, Steely Resolve and the battle
+                         standards don't demand an enemy themselves; Sanctify (330) Buff entries cast after gird. Hidden
+                         rogues use rgambit stealth kneel/stand. Hide, kneel and stand send once per try (combat_send).
+                         + Add Custom on the Attack and Buff routines: your own command with spell, cooldown, buff and
+                         debuff gates, {target}/{self}, a Don't Repeat For time and Edit.
+     December 24, 2026 - PvP (General tab): with Enable PvP checked, players listed in PvP Targets who are in the
+                         room and alive are attacked with the Attack Routine and creatures are ignored. Area
+                         attacks, open casts, area spells and 2+ target entries are left out; no looting meanwhile.
+                         When they die or leave (or osacombat stops), TARGET CLEAR.
 =end
 
 def osacombat_help_display
@@ -258,28 +262,42 @@ def combat_wait_until_rt_over(stance_only = false)
 	end
 end
 
-# Before a stance change: only hard RT blocks it
-def combat_wait_stance_rt
-	combat_wait_until_rt_over(true)
+# ---------- The one roundtime wait ----------
+#   :stance  - before a stance change: only hard RT blocks it
+#   :full    - before any other action (attacks, casts, items, commands): hard and cast RT
+#   :routine - like :full, but skipped while ForceRT is handing off to the next routine entry
+# The older names below are kept as shortcuts so existing calls behave exactly as before.
+def combat_wait(kind = :full)
+	return if kind == :routine && $osa_next_forcert
+	combat_wait_until_rt_over(kind == :stance)
 end
 
-# Before any other action (attacks, maneuvers, items, commands): hard RT and cast RT
-def combat_wait_full_rt
-	combat_wait_until_rt_over
-end
+def combat_wait_stance_rt; combat_wait(:stance);  end   # before a stance change
+def combat_wait_full_rt;   combat_wait(:full);    end   # before any other action
+def combat_wait_rt;        combat_wait(:routine); end   # between routine actions
+def wait_castrt;           combat_wait(:full);    end   # right before a cast
+def wait_action_rt;        combat_wait(:routine); end   # after a cast / activation
 
-# Sends a command and waits up to 3 seconds for an answer, never longer. fput waits for a reply
-# with no time limit and resends after "Wait N sec.", which can leave a stopping script hung.
-# A "...wait" / "Wait N sec." waits out the roundtime and tries again (3 tries at most).
-def combat_timed_put(cmd, pattern = /.+/)
+# ---------- The one sender ----------
+# Waits out roundtime, sends the command ONCE and waits up to 3 seconds for a reply matching
+# expect (lines that don't match, like spell fades, are ignored). A "...wait N" reply is never
+# resent straight away: the downstream hook sets a hold, and the next try's combat_wait sits it
+# out. At most `tries` sends. Returns the matching reply, or nil if none came.
+def combat_send(cmd, expect: /.+/, tries: 3, wait: :full)
 	result = nil
-	3.times do
-		combat_wait_full_rt
-		result = dothistimeout cmd, 3, Regexp.union(pattern, COMBAT_RT_WAIT_LINE)
+	tries.times do
+		combat_wait(wait)
+		break if checkdead
+		combat_debug_send(cmd)
+		result = dothistimeout cmd, 3, Regexp.union(expect, COMBAT_RT_WAIT_LINE)
 		break unless result.to_s =~ COMBAT_RT_WAIT_LINE
-		sleep [$1.to_i - 1, 0].max + 0.2
 	end
 	result
+end
+
+# Older name for combat_send (no time-limitless fput, no instant resend after "...wait")
+def combat_timed_put(cmd, pattern = /.+/)
+	combat_send(cmd, expect: pattern)
 end
 
 # ---------- Debug logging ----------
@@ -320,23 +338,6 @@ def combat_act(cmd)
 	end
 	combat_debug("RT SEEN for #{cmd}", (Time.now > deadline ? "none within 2.5s" : "#{format('%.2f', Time.now - sent)}s after send"))
 	result
-end
-
-# Before an action in a routine (skipped while ForceRT is handing off to the next entry)
-def combat_wait_rt
-	return if $osa_next_forcert
-	combat_wait_full_rt
-end
-
-# Right before a spell cast or magical activation
-def wait_castrt
-	combat_wait_full_rt
-end
-
-# After a cast/activation: waits out its RT (hard and cast RT)
-def wait_action_rt
-	return if $osa_next_forcert
-	combat_wait_full_rt
 end
 
 # Captain's quarters of each ship type, by the ship's room range. Ships of one type share room
@@ -474,7 +475,101 @@ def combat_change_stance(new_stance, force = true)
     end
 end
 
+# ---------- PvP ----------
+# With Enable PvP checked, any player named in PvP Targets who is in the room and alive is attacked
+# instead of creatures: creatures are ignored entirely while one is present. The Attack Routine runs
+# against them, minus anything that can't hit a player or would also hit bystanders (area attacks,
+# open casts, area spells, entries needing 2+ targets). Looting waits until they're gone (players
+# can't be looted). When they die or leave, osacombat goes back to creatures as usual.
+
+# Area attacks: they don't hit players, or they hit everyone in the room
+_osa_const = ([
+	"Clash (Brawling)", "Cyclone (Polearm)", "Pin Down (Ranged)", "Pulverize (Blunt)", "Shield Throw",
+	"Shield Trample", "Volley (Ranged)", "Whirling Blade (Edged)", "Whirlwind (Two-Handed)",
+	"Bertrandt's Bellow (Open)", "Carn's Cry (Open)", "Garrelle's Growl (Open)", "Crowd Press",
+	"Dark Energy Wings: Barbed Sweep", "Dark Energy Wings: Rain of Thorns", "Light Energy Wings: Radiant Pulse",
+	"Light Energy Wings: Blast of Brilliance", "Light Energy Wings: Blinding Reprisal", "Mounted Combat: Trample",
+	"Pound (Flare Gloves)", "Symbol of Holiness", "Symbol of Turning", "Voln Sleep",
+	"Divine Incarnation: Onslaught (1650)"
+]).uniq.freeze
+COMBAT_PVP_AOE_ATTACKS = _osa_const unless defined?(COMBAT_PVP_AOE_ATTACKS) && COMBAT_PVP_AOE_ATTACKS == _osa_const
+# Area spells
+_osa_const = %w[135 217 316 335 410 435 518 609 635 709 720 909 912 1614].freeze
+COMBAT_PVP_AOE_SPELLS = _osa_const unless defined?(COMBAT_PVP_AOE_SPELLS) && COMBAT_PVP_AOE_SPELLS == _osa_const
+
+# The first listed player in the room who is alive, or nil (also nil with Enable PvP unchecked)
+def combat_pvp_target
+	return nil unless @combat_data["pvp_enabled"]
+	names = @combat_data["pvp_targets"].to_s.split(",").map { |n| n.strip.downcase }.reject(&:empty?)
+	return nil if names.empty?
+	GameObj.pcs.find { |pc| names.include?(pc.noun.to_s.downcase) && pc.status.to_s !~ /dead|gone/ }
+rescue StandardError
+	nil
+end
+
+# How many targets there are: the PvP player counts as one while being fought, otherwise the creatures
+def combat_target_count
+	$osa_pvp_target ? 1 : GameObj.targets.count
+end
+
+# Targets the PvP player (TARGET <name>). True once they are your target.
+def combat_pvp_aim
+	pc = combat_pvp_target
+	$osa_pvp_target = pc
+	return false unless pc
+	return true if XMLData.current_target_id.to_s == pc.id.to_s
+	fput "target #{pc.noun}"
+	deadline = Time.now + 1
+	sleep 0.05 until XMLData.current_target_id.to_s == pc.id.to_s || Time.now > deadline
+	$osa_pvp_engaged = true if XMLData.current_target_id.to_s == pc.id.to_s
+	XMLData.current_target_id.to_s == pc.id.to_s
+end
+
+# Once the PvP player dies or leaves (or PvP is switched off), TARGET CLEAR, once
+def combat_pvp_clear_target
+	return unless $osa_pvp_engaged
+	$osa_pvp_engaged = false
+	fput "target clear"
+end
+
+# Entries left out against a player
+def combat_pvp_skip?(entry)
+	return true if entry['open_cast']
+	return true if entry['min_targets'].to_i > 1
+	if entry['kind'] == 'spell'
+		COMBAT_PVP_AOE_SPELLS.include?(entry['type'].to_s.strip)
+	else
+		COMBAT_PVP_AOE_ATTACKS.include?(entry['type'].to_s) || entry['type'].to_s.include?("(Open)")
+	end
+end
+
+# One pass of the Attack Routine against the PvP player
+def combat_pvp_round
+	return unless combat_pvp_aim
+	begin
+		load_attack_vars
+		combat_wait_rt unless $osa_next_forcert
+		(@attack_routine || []).each_with_index do |entry, idx|
+			break if checkdead || combat_pvp_target.nil?
+			next_entry = @attack_routine[idx + 1]
+			$osa_next_forcert = next_entry&.dig('use_forcert') ? true : false
+			next if combat_pvp_skip?(entry)
+			if entry["kind"] == "attack" || entry["kind"] == "custom"
+				dispatch_attack_entry(entry)
+			else
+				dispatch_spell_entry(entry)
+			end
+			health_monitor
+			combat_wait_rt unless next_entry&.dig('use_forcert')
+		end
+	ensure
+		$osa_pvp_target = nil
+	end
+end
+
 def get_target
+	# PvP: the listed player is the only target
+	return combat_pvp_aim if $osa_pvp_target
 	# Build combined exclusion list from old exclusion field + living/undead exclusion fields
 	excluded = (@combat_data["exclusion"].to_s.split(", ") +
 	            @combat_data["living_exclusion"].to_s.split(",") +
@@ -749,17 +844,24 @@ def combat_stand_when_clear
 	return unless @combat_data["use_kneel"] || $osa_entry_kneel
 	return if GameObj.targets.any? { |n| n.type !~ /passive/ && n.status !~ /dead|gone/ }
 	return if stunned? || webbed? || bound? || checkdead
-	$osa_entry_kneel = false
-	combat_wait_rt
-	3.times do
-		break unless kneeling?
-		osa_put 'stand'
-		combat_wait_rt
+	# After a failed batch, wait a minute before trying again instead of retrying every loot pass
+	return if $osa_stand_gave_up_at && Time.now - $osa_stand_gave_up_at < 60
+	combat_wait_full_rt
+	combat_stand_bounded(true)
+	# Only drop the Use Kneel hold once you're really up
+	if standing?
+		$osa_stand_gave_up_at = nil
+		$osa_entry_kneel = false
+	else
+		$osa_stand_gave_up_at = Time.now
+		respond "--- OSACombat: Room is clear but you're still not standing; will try again in a minute."
 	end
 end
 
 def looter
 	health_monitor
+	# PvP: no looting (or creature cleanup) while a listed player is in the room
+	return if combat_pvp_target
 	combat_stand_when_clear
 	checkfordead
 	# No corpses left: the next kill starts a fresh skinner hold
@@ -998,15 +1100,89 @@ def prep_reset
 	
 end
 
+# Rogue Gambits ranks, saved per character as gambits_ranks. rgambit stealth kneel needs 52 ranks and
+# rgambit stealth stand 55; both keep you hidden. Never runs GLD mid-fight: see combat_gambits_refresh.
+def combat_gambits_ranks
+	@combat_data["gambits_ranks"].to_i
+end
+
+# Reads GLD and returns the Rogue Gambits ranks (63 when mastered, 0 when untrained), or nil when the
+# reply couldn't be read, so an unknown result is never saved as zero.
+def combat_gambits_from_gld
+	lines = Lich::Util.quiet_command("gld", /Guild/i, /GLD MENU|<prompt/, true, 5, true)
+	text = Array(lines).join("\n").gsub(/<[^>]+>/, "")
+	return nil if text.strip.empty?
+	skill = /(?:Rogue (?:Guild )?)?Gambits/i
+	return 63 if text =~ /You are a Master of #{skill}\./i
+	m = text.match(/You have (\d+) ranks? in the #{skill} skill\./i)
+	return m[1].to_i if m
+	return 0 if text =~ /You have no ranks in the #{skill} skill\./i
+	# No Gambits line: only call it zero when the report is complete (it ends with the GLD MENU line)
+	return 0 if text =~ /You are a .* of the Rogue Guild/i && text =~ /GLD MENU/
+	nil
+rescue StandardError
+	nil
+end
+
+# At startup on a rogue: once the saved ranks cover both maneuvers (55+), skip GLD entirely.
+# Otherwise read GLD and save what it shows; an unreadable reply keeps the saved value.
+def combat_gambits_refresh
+	return unless Stats.prof.to_s == "Rogue"
+	return if combat_gambits_ranks >= 55
+	ranks = combat_gambits_from_gld
+	if ranks.nil?
+		respond "--- OSACombat: Couldn't read Rogue Gambits ranks from GLD; keeping the saved value (#{combat_gambits_ranks})."
+		return
+	end
+	return if ranks == @combat_data["gambits_ranks"]
+	@combat_data["gambits_ranks"] = ranks
+	combat_save_settings!
+	respond "--- OSACombat: Rogue Gambits ranks: #{ranks == 63 ? 'Master' : ranks}." \
+	        "#{ranks >= 52 ? ' Stealth kneel on.' : ''}#{ranks >= 55 ? ' Stealth stand on.' : ''}"
+end
+
+# "rgambit stealth kneel" / "rgambit stealth stand" while hidden with enough ranks, else the plain command
+def combat_kneel_cmd
+	(hiding? && combat_gambits_ranks >= 52) ? "rgambit stealth kneel" : "kneel"
+end
+
+def combat_stand_cmd
+	(hiding? && combat_gambits_ranks >= 55) ? "rgambit stealth stand" : "stand"
+end
+
 def stand(stand_command = nil)
     return if (@combat_data["use_kneel"])
     # A routine entry with Use Kneel knelt on purpose; stay down until an entry without it fires
     return if $osa_entry_kneel
-		if ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
-			until (standing?)
-			osa_put 'stand'
-		end
+	combat_stand_bounded
+end
+
+# Shared bounded stand. Up to 3 tries with stealth stand when hidden (it can "remain in your current
+# position"), then plain stand with a warning since that can reveal you. Gives up after 6 tries.
+# Returns true only when actually standing. With guard_enemies, never falls back to a revealing
+# plain stand while hidden if live enemies have come back.
+# One posture command through combat_send (sent once, "...wait" sat out, never resent early),
+# then wait out the roundtime it caused. The caller's loop decides whether to try again.
+_osa_const = /kneeling position|standing position|remain in your current position|revealed your location|You (?:kneel|stand)|already (?:kneeling|standing)|\.\.\.wait \d|^Wait \d|can't|cannot/
+COMBAT_POSTURE_REPLY = _osa_const unless defined?(COMBAT_POSTURE_REPLY) && COMBAT_POSTURE_REPLY == _osa_const
+def combat_posture_put(cmd)
+	combat_send(cmd, expect: COMBAT_POSTURE_REPLY)
+	sleep 0.3
+	combat_wait(:full)
+end
+
+def combat_stand_bounded(guard_enemies = false)
+	attempts = 0
+	until standing? || attempts >= 6
+		break if stunned? || webbed? || bound? || checkdead
+		break if guard_enemies && attempts >= 3 && hiding? &&
+		         GameObj.targets.any? { |n| n.type !~ /passive/ && n.status !~ /dead|gone/ }
+		cmd = attempts < 3 ? combat_stand_cmd : "stand"
+		respond "--- OSACombat: Stealth stand isn't working; standing normally (this can reveal you)." if attempts == 3 && hiding?
+		combat_posture_put cmd
+		attempts += 1
 	end
+	standing?
 end
 
 def healing_stance
@@ -1075,38 +1251,66 @@ end
 	
 def kneel_check
 	health_monitor
-	if !checkkneeling && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
-		combat_wait_rt
-		fput "kneel"
-		combat_wait_rt
+	combat_ensure_kneel(@combat_data["use_stealth"])
+end
+
+# Kneel and confirm it took. Stealth kneel can leave you where you are, so retry up to 3 times,
+# waiting out the real roundtime each time (even when ForceRT is pending). With stealth wanted,
+# re-hide first if a try revealed you. Returns true only when actually kneeling.
+def combat_ensure_kneel(want_hidden = false)
+	3.times do
+		return true if kneeling?
+		return false if stunned? || webbed? || bound? || checkdead
+		combat_wait_full_rt
+		if want_hidden && !hiding?
+			combat_hide
+			next unless hiding?   # stealth wanted: don't kneel in the open, try the hide again
+		end
+		combat_posture_put combat_kneel_cmd
 	end
+	kneeling?
+end
+
+# Hide and confirm it took (2 tries). Returns true only when actually hidden.
+def combat_ensure_hidden
+	2.times do
+		return true if hiding?
+		return false if stunned? || webbed? || bound? || checkdead
+		combat_hide
+	end
+	hiding?
+end
+
+# Warn (at most every 30s) when an attack that needs kneeling is skipped
+def combat_kneel_skip_warn(name, why = "kneel")
+	return if $osa_kneel_warn_at && Time.now - $osa_kneel_warn_at < 30
+	$osa_kneel_warn_at = Time.now
+	respond "--- OSACombat: Couldn't #{why}; skipped #{name}."
+end
+
+# Every hide goes through here: wait out roundtime, send HIDE once (no resend on "...wait"),
+# wait for its answer, then wait out the roundtime hiding causes. Returns the game's reply.
+_osa_const = /blend with the surroundings|fail to slip|no one has noticed|can't see anywhere to hide|already hidden|can't hide|cannot hide/
+COMBAT_HIDE_REPLY = _osa_const unless defined?(COMBAT_HIDE_REPLY) && COMBAT_HIDE_REPLY == _osa_const
+def combat_hide
+	reply = combat_send("hide", expect: COMBAT_HIDE_REPLY)
+	sleep 0.3
+	combat_wait(:full)
+	reply
 end
 
 def hide_time
 	health_monitor
-	if GameObj.targets.count >= 1 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
-		if checkhidden
-			return
-		else
-			result = dothistimeout "hide", 3, /fail to slip|that no one has noticed|but can't see anywhere/
-			if result.to_s =~ /fail to slip/
-				combat_wait_rt
-				combat_act "hide"
-			elsif result.to_s =~ /that no one has noticed/
-				return
-			elsif result.to_s =~ /but can't see anywhere/
-				return
-			end
-		end
-	else
-		return
-	end
+	return unless combat_target_count >= 1 && !stunned? && !webbed? && !bound? && !checkdead
+	return if checkhidden
+	# One retry when the first attempt fails to slip into hiding
+	combat_hide if combat_hide.to_s =~ /fail to slip/ && !hiding?
 end
 
 ###### Basic Attack Function
 			
 def chicken_attack
-	if GameObj.targets.count > 0 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
+	if combat_target_count > 0 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
 		if @combat_data["noattack"]
 			combat_stance_offensive
 			if @combat_data["use_waylay"]
@@ -1120,7 +1324,7 @@ def chicken_attack
 end
 
 def chicken_fire
-	if GameObj.targets.count > 0 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
+	if combat_target_count > 0 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
 		if @combat_data["noattack"]
 			combat_stance_offensive
 			combat_act "fire"
@@ -1130,7 +1334,7 @@ def chicken_fire
 end
 
 def uac_round
-	if GameObj.targets.count >= 1 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
+	if combat_target_count >= 1 && ((!stunned?) && (!webbed?) && (!bound?) && (!checkdead))
 		if $osacombat_uac_current_attack == 0
 			$osacombat_uac_current_attack = "jab"
 		elsif $osacombat_uac_current_attack == nil
@@ -1236,7 +1440,7 @@ def do_hurl(entry)
 
 	# Only recover if checked -- bandolier/returner users skip this
 	if recover
-		allgone = GameObj.targets.none? { |n| n.status.to_s !~ /dead|gone/ }
+		allgone = $osa_pvp_target ? combat_pvp_target.nil? : GameObj.targets.none? { |n| n.status.to_s !~ /dead|gone/ }
 		recover_hurl_sweep(noun, container, use_container, origin_room) if allgone
 	end
 
@@ -2493,7 +2697,7 @@ def do_mstrike(entry: nil)
 	end
 	# Sets MSTRIKE up the first time it's used, and again only if this entry's attack type differs
 	return unless mstrike_setup(entry)
-	if GameObj.targets.count >= 2 && $osacombat_my_mstrike_focus == 0 && $osacombat_my_mstrike_open >= 1
+	if combat_target_count >= 2 && $osacombat_my_mstrike_focus == 0 && $osacombat_my_mstrike_open >= 1
 		combat_stance_offensive
 		combat_act "mstrike"
 		combat_wait_rt
@@ -2501,7 +2705,7 @@ def do_mstrike(entry: nil)
 	elsif $osacombat_my_mstrike_focus >= 1 && $osacombat_my_mstrike_open >= 1
 		get_target
 		combat_stance_offensive
-		cmd = GameObj.targets.count >= 2 ? "mstrike" : "mstrike target"
+		cmd = combat_target_count >= 2 ? "mstrike" : "mstrike target"
 		fput cmd
 		combat_wait_rt
 		combat_stance_defensive
@@ -2513,14 +2717,14 @@ def mstrike_routine
 		if Effects::Cooldowns.active? "Multi-Strike" or ((stunned?) or (webbed?) or (bound?))
 			return
 		else
-			if GameObj.targets.count >= 2 && $osacombat_my_mstrike_focus == 0 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
+			if combat_target_count >= 2 && $osacombat_my_mstrike_focus == 0 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
 				if Char.percent_stamina >= 50
 					combat_stance_offensive
 					combat_act "mstrike"
 					combat_wait_rt
 					combat_stance_defensive
 				end
-			elsif GameObj.targets.count == 1 && $osacombat_my_mstrike_focus >= 1 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
+			elsif combat_target_count == 1 && $osacombat_my_mstrike_focus >= 1 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
 				if Char.percent_stamina >= 50
 					get_target
 					combat_stance_offensive
@@ -2528,7 +2732,7 @@ def mstrike_routine
 					combat_wait_rt
 					combat_stance_defensive
 				end
-			elsif GameObj.targets.count >= 2 && $osacombat_my_mstrike_focus >= 1 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
+			elsif combat_target_count >= 2 && $osacombat_my_mstrike_focus >= 1 && $osacombat_my_mstrike_open >= 1 && @combat_data["use_mstrike"]
 				if Char.percent_stamina >= 50
 					combat_stance_offensive
 					combat_act "mstrike"
@@ -2808,7 +3012,7 @@ def forcert_suffix
 end
 
 def do_uac_single(attack_cmd, entry = nil)
-	return unless GameObj.targets.count >= 1
+	return unless combat_target_count >= 1
 	return if stunned? || webbed? || bound? || checkdead
 	# On first call use the specified attack; on subsequent until_dead iterations
 	# use whatever the chain determined as the next attack
@@ -2836,13 +3040,13 @@ def do_uac_single(attack_cmd, entry = nil)
 end
 
 def dispatch_attack(atk, stam_min, mana_min, enemy_min, enemy_max, base_var: nil, entry: nil, forcert: false)
-	return if stunned? || webbed? || bound? || checkdead || GameObj.targets.empty?
+	return if stunned? || webbed? || bound? || checkdead || combat_target_count == 0
 	return if Char.stamina.to_i < stam_min
 	return if Char.mana.to_i < mana_min
-	return if GameObj.targets.count < enemy_min
-	return if GameObj.targets.count > enemy_max
+	return if combat_target_count < enemy_min
+	return if combat_target_count > enemy_max
 	return unless get_target
-	return if excluded_target?
+	return if !$osa_pvp_target && excluded_target?
 	return unless base_var.nil? || target_in_routine?(base_var)
 	$osa_forcert_active = forcert
 	case atk
@@ -2964,12 +3168,13 @@ def living_entry_conditions_met?(entry)
 		return false if Char.stamina.to_i < entry['min_stam'].to_i
 	end
 	return false if Char.stamina.to_i > entry['max_stam'].to_i
-	# Target count conditions
-	tc = GameObj.targets.count
+	# Target count conditions (a PvP player counts as one target)
+	return false if $osa_pvp_target && combat_pvp_skip?(entry)
+	tc = $osa_pvp_target ? 1 : GameObj.targets.count
 	return false if tc < entry['min_targets'].to_i
 	return false if tc > entry['max_targets'].to_i
 	# Target state conditions -- evaluated against the current primary target
-	tgt = GameObj.target
+	tgt = $osa_pvp_target ? combat_pvp_target : GameObj.target
 	return false unless tgt
 	status = tgt.status.to_s
 	# Target state conditions -- prone covers stunned/webbed/frozen/kneeling/lying down etc.
@@ -3024,6 +3229,7 @@ def combat_opener_key(entry)
 end
 
 def combat_opener_live_ids
+	return [$osa_pvp_target.id] if $osa_pvp_target
 	GameObj.targets.reject { |t| t.status.to_s =~ /dead|gone/ }.map(&:id)
 end
 
@@ -3085,6 +3291,106 @@ def combat_opener_finish(entry)
 	true
 end
 
+# ---------- Add Custom entries ----------
+# A custom entry sends its own command. Its gates (a spell, cooldown, buff or debuff by name, each
+# "while active" or "while not active") must all pass, and "Don't Repeat For" holds it back for that
+# many seconds after it goes out. In the command {target} becomes the current target (#id) and
+# {self} your name. A command starting with ; runs a script (do_client) instead of going to the game.
+_osa_const = %w[spell cooldown buff debuff].freeze
+COMBAT_CUSTOM_GATE_TYPES = _osa_const unless defined?(COMBAT_CUSTOM_GATE_TYPES) && COMBAT_CUSTOM_GATE_TYPES == _osa_const
+$osa_custom_last ||= {}
+
+def combat_custom_registry(kind)
+	case kind.to_s
+	when "spell"    then Effects::Spells
+	when "cooldown" then Effects::Cooldowns
+	when "buff"     then Effects::Buffs
+	when "debuff"   then Effects::Debuffs
+	end
+end
+
+# Is the named spell / cooldown / buff / debuff running? Names match without regard to case; a spell
+# can also be given by number.
+def combat_custom_effect_active?(kind, name)
+	name = name.to_s.strip
+	return false if name.empty?
+	if kind.to_s == "spell"
+		sp = (name =~ /\A\d+\z/ ? Spell[name.to_i] : Spell[name]) rescue nil
+		return true if sp && sp.active?
+	end
+	reg = combat_custom_registry(kind)
+	return false unless reg
+	now = Time.now.to_f
+	reg.to_h.any? { |k, v| k.to_s.casecmp?(name) && (v.respond_to?(:to_f) ? v.to_f > now : true) }
+rescue StandardError
+	false
+end
+
+def combat_custom_gates_ok?(entry)
+	Array(entry['gates']).all? do |g|
+		active = combat_custom_effect_active?(g['type'], g['name'])
+		g['state'].to_s == 'inactive' ? !active : active
+	end
+end
+
+def combat_custom_key(entry)
+	"#{entry['kind']}|#{entry['type']}"
+end
+
+# Gates pass and the Don't Repeat For time has run out
+def combat_custom_ready?(entry)
+	delay = entry['custom_delay'].to_f
+	last = $osa_custom_last[combat_custom_key(entry)]
+	return false if delay > 0 && last && Time.now - last < delay
+	combat_custom_gates_ok?(entry)
+end
+
+# The command with {target} and {self} filled in, or nil when it needs a target and there is none
+def combat_custom_command(entry)
+	cmd = entry['custom_command'].to_s.strip
+	return nil if cmd.empty?
+	if cmd.include?("{target}")
+		tgt = $osa_pvp_target ? combat_pvp_target : GameObj.target
+		return nil if tgt.nil? || tgt.status.to_s =~ /dead|gone/
+		cmd = cmd.gsub("{target}", "##{tgt.id}")
+	end
+	cmd.gsub("{self}", Char.name.to_s)
+end
+
+# Sent once through combat_send (roundtime waited out, no resend on "...wait"); ; runs a script
+def combat_custom_send(entry, cmd)
+	$osa_custom_last[combat_custom_key(entry)] = Time.now
+	combat_debug("CUSTOM #{entry['type']}", cmd)
+	if cmd.start_with?(";")
+		do_client cmd
+	else
+		combat_send(cmd)
+		sleep 0.3
+	end
+end
+
+# Attack Routine custom entry: attacking stance, the command, then back to the defending stance
+def combat_custom_attack(entry)
+	cmd = combat_custom_command(entry)
+	return if cmd.nil?
+	combat_wait_rt
+	combat_stance_offensive
+	combat_cmd_sent!
+	combat_persona_fire
+	combat_custom_send(entry, cmd)
+	combat_wait_rt
+	combat_stance_defensive
+end
+
+# Buff routine custom entry (the entry's enemy setting is checked by groupeffects)
+def combat_custom_buff(entry)
+	return unless combat_custom_ready?(entry)
+	cmd = combat_custom_command(entry)
+	return if cmd.nil?
+	combat_wait(:full)
+	combat_custom_send(entry, cmd)
+end
+
 def dispatch_attack_entry(entry)
 	uac_attacks = %w[Jab Punch Kick Grapple]
 	repeat_count = entry['repeat_count'].to_i
@@ -3102,12 +3408,19 @@ def dispatch_attack_entry(entry)
 	loop do
 		may_be_last = until_dead || until_prone || (reps_done + 1 >= repeat_count)
 		$osa_next_forcert = next_forcert && may_be_last
-		return if stunned? || webbed? || bound? || checkdead || GameObj.targets.empty?
-		return unless GameObj.targets.any? { |t| t.status.to_s !~ /dead|gone/ }
-		return unless get_target
-		return if excluded_target?
+		return if stunned? || webbed? || bound? || checkdead
+		if $osa_pvp_target
+			return unless combat_pvp_aim
+		else
+			return if GameObj.targets.empty?
+			return unless GameObj.targets.any? { |t| t.status.to_s !~ /dead|gone/ }
+			return unless get_target
+			return if excluded_target?
+		end
 		# Once Per Target: skip if this entry already went out at the current target
 		return if reps_done == 0 && combat_once_locked?(entry)
+		# Add Custom entries: their gates and Don't Repeat For time
+		return if entry['kind'] == 'custom' && !combat_custom_ready?(entry)
 		return unless living_entry_conditions_met?(entry)
 		# Reset UAC chain only when target changes, using global to persist across routine cycles
 		if uac_attacks.include?(entry['type']) && GameObj.target&.id != $osa_uac_last_target
@@ -3125,8 +3438,19 @@ def dispatch_attack_entry(entry)
 		# Use Kneel: stay kneeling (the auto-stand in stand() waits) until an entry without it fires
 		$osa_entry_kneel = entry['use_kneel'] ? true : false
 		stand_check if !entry['use_kneel'] && kneeling? && !@combat_data["use_kneel"]
-		fput "kneel" if entry['use_kneel'] && !kneeling?
-		combat_act "hide"  if entry['use_stealth'] && !hiding?
+		# Hide before kneeling so a rogue with the Gambits ranks can kneel without being revealed
+		combat_hide if entry['use_stealth'] && !hiding?
+		# Use Kneel: the attack needs you kneeling, so confirm it and skip the attack if it didn't take
+		if entry['use_kneel'] && !kneeling? && !combat_ensure_kneel(entry['use_stealth'])
+			combat_kneel_skip_warn(entry['type'], entry['use_stealth'] ? "hide and kneel" : "kneel")
+			return
+		end
+		# Use Stealth is required: check hiding on its own (a kneel can reveal you, or you may have
+		# been spotted while already kneeling) and skip rather than attack in the open
+		if entry['use_stealth'] && !combat_ensure_hidden
+			combat_kneel_skip_warn(entry['type'], "hide")
+			return
+		end
 		# Re-check target conditions immediately before firing in case status changed
 		return unless living_entry_conditions_met?(entry)
 		if entry['use_quickstrike'] && !entry['quickstrike_value'].to_s.strip.empty?
@@ -3144,7 +3468,11 @@ def dispatch_attack_entry(entry)
 		combat_opener_begin if entry['opener'] && !opener_marked
 		combat_once_begin if entry['once_per_target'] && !once_marked
 		combat_mystic_strike(entry)
-		dispatch_attack(entry['type'], 0, 0, 0, 99, entry: entry, forcert: $osa_forcert_active)
+		if entry['kind'] == 'custom'
+			combat_custom_attack(entry)
+		else
+			dispatch_attack(entry['type'], 0, 0, 0, 99, entry: entry, forcert: $osa_forcert_active)
+		end
 		combat_persona_arm(nil)
 		$osa_forcert_active = false
 		opener_marked = combat_opener_finish(entry) if entry['opener'] && !opener_marked
@@ -3177,6 +3505,10 @@ end
 def dispatch_support_entry(entry)
 	return if $osa_anti_magic_room
 	return if stunned? || webbed? || bound? || checkdead
+	if entry['kind'] == 'custom'
+		combat_custom_buff(entry)
+		return
+	end
 	ability = entry['type'].to_s
 	case ability
 	when "Sign of Warding"       then society_cast("Sign of Warding")
@@ -3502,7 +3834,7 @@ SUPPORT_DESCRIPTIONS = _osa_const unless defined?(SUPPORT_DESCRIPTIONS) && SUPPO
 # ---------------------------------------------------------------------------
 
 def living_routine_default_entry(kind)
-  {
+  base = {
     'kind'            => kind,
     'type'            => '',
     'stance'          => '',
@@ -3554,6 +3886,8 @@ def living_routine_default_entry(kind)
     'undead_only'           => false,
     'persona'               => false,
   }
+  base.merge!('custom_name' => '', 'custom_command' => '', 'custom_delay' => 0, 'gates' => []) if kind == 'custom'
+  base
 end
 
 # One Attack Routine for every target. Entries marked living_only or undead_only only fire on that kind
@@ -3680,14 +4014,16 @@ def can_cast_spell(spell, cast_type, stam_min, mana_min, enemy_min, enemy_max, w
 	spell = spell.to_s.strip
 	return if spell.empty? || spell == "0"
 	return if Effects::Debuffs.active?("Mystic Impedance") || Effects::Debuffs.active?("Silenced")
-	return if stunned? || webbed? || bound? || checkdead || GameObj.targets.empty?
+	return if stunned? || webbed? || bound? || checkdead
+	return if GameObj.targets.empty? && !$osa_pvp_target
 	return unless get_target
-	return if excluded_target?
+	return if !$osa_pvp_target && excluded_target?
 	return unless base_var.nil? || target_in_routine?(base_var)
 	return if Char.stamina.to_i < stam_min.to_i
 	return if Char.mana.to_i    < mana_min.to_i
-	return if GameObj.targets.count < enemy_min.to_i
-	return if GameObj.targets.count > enemy_max.to_i
+	tc = $osa_pvp_target ? 1 : GameObj.targets.count
+	return if tc < enemy_min.to_i
+	return if tc > enemy_max.to_i
 	unless Spell[spell].known?
 		echo "------==== You Do Not Know Spell #{spell}. Check Your Spell Settings. ==== ------"
 		return
@@ -3828,7 +4164,7 @@ def combat
 		next if entry['type'] == 'Hurl Weapon' && @hurl_container_empty
 		next unless combat_entry_target_kind_ok?(entry)
 		check_animated_weapon
-		if entry["kind"] == "attack"
+		if entry["kind"] == "attack" || entry["kind"] == "custom"
 			dispatch_attack_entry(entry)
 		else
 			dispatch_spell_entry(entry)
@@ -3840,6 +4176,8 @@ def combat
 	end
 	if !$poaching
 		if @combat_data["use_kneel"]
+			# Hide first so a rogue with the Gambits ranks can kneel without being revealed
+			hide_time if @combat_data["use_stealth"]
 			kneel_check
 		end
 	end
@@ -6108,6 +6446,9 @@ def self.combat_populate_general(rows)
 	combat_ui(row, :entry, label: "Encumbrance Warning %:", tip: "When checked, tells the crew channel \"The Weight Of My Gear Begins To Burden Me!\" once your encumbrance reaches this percent, at most once every 2 minutes. Unchecked, nothing is said. Default 30.", var: 'encumb_warn_percent', width_chars: 4, default: "30", label_width: 180)
 	combat_ui(row, :check_box, var: 'encumb_warn', tip: "When checked, tells the crew channel \"The Weight Of My Gear Begins To Burden Me!\" once your encumbrance reaches this percent, at most once every 2 minutes. Unchecked, nothing is said. Default 30.", default: false)
 	row = combat_ui(rows, :row)
+	combat_ui(row, :entry, label: "PvP Targets:", tip: "Players to attack, separated by commas (Bait, Subeta). With the box checked, osacombat attacks any of them who is in the room and alive, and ignores creatures while they are. It runs your Attack Routine against them, leaving out area attacks, open casts, area spells and entries that need 2 or more targets, since those either don't hit players or would hit everyone in the room. No looting until they're gone. When they die or leave, it goes back to creatures.", var: 'pvp_targets', width_chars: 30, default: "", label_width: 180)
+	combat_ui(row, :check_box, var: 'pvp_enabled', tip: "Enable PvP: attack the players listed in PvP Targets when they are in the room. Unchecked, players are never attacked.", default: false)
+	row = combat_ui(rows, :row)
 	combat_ui(row, :entry, label: "Safe Room:", tip: "Will run to this room before the seeking healing process. Defaults to your current room.", var: 'safe_room', width_chars: 8, default: nil, label_width: 180)
 	row = combat_ui(rows, :row)
 	combat_ui(row, :entry, label: "UAC Hand Wraps:", tip: "The noun of your UAC hand wraps. Used in Blessing routines.", var: 'uachands', width_chars: 8, default: "", label_width: 180)
@@ -6213,6 +6554,7 @@ def self.build_support_entry_row(entry, idx, rows, section)
 	lbl = Gtk::Label.new(entry['type'].to_s)
 	lbl.xalign = 0.0
 	vbox.pack_start(lbl, expand: false, fill: false, padding: 0)
+	custom_entry_info_labels(vbox, entry) if entry['kind'] == 'custom'
 
 	opt_row = Gtk::Box.new(:horizontal, 8)
 	vbox.pack_start(opt_row, expand: false, fill: false, padding: 0)
@@ -6276,6 +6618,13 @@ def self.build_support_entry_row(entry, idx, rows, section)
 	$_osa_gc << h_down
 	down_btn.signal_connect("clicked", &h_down)
 
+	if entry['kind'] == 'custom' && section == :buff
+		edit_btn = Gtk::Button.new(label: "Edit")
+		h_edit = proc { open_custom_buff_dialog(idx); false }
+		$_osa_gc << h_edit
+		edit_btn.signal_connect("clicked", &h_edit)
+		btn_row.pack_start(edit_btn, expand: false, fill: false, padding: 0)
+	end
 	[del_btn, up_btn, down_btn].each { |b| btn_row.pack_start(b, expand: false, fill: false, padding: 0) }
 	frame
 end
@@ -6350,6 +6699,14 @@ def self.build_support_section(rows, title, options, section, container_var)
 	$_osa_gc << h_add
 	add_btn.signal_connect("clicked", &h_add)
 	add_row.pack_start(add_btn, expand: false, fill: false, padding: 0)
+	if section == :buff
+		cus_btn = Gtk::Button.new(label: "  + Add Custom  ")
+		cus_btn.tooltip_text = "Add your own command to the buff routine, with gates on spells, cooldowns, buffs and debuffs."
+		h_cus = proc { open_custom_buff_dialog(nil); false }
+		$_osa_gc << h_cus
+		cus_btn.signal_connect("clicked", &h_cus)
+		add_row.pack_start(cus_btn, expand: false, fill: false, padding: 0)
+	end
 	rows.pack_start(add_row, expand: false, fill: false, padding: 0)
 
 	# Description label below the add row -- updates when selection changes
@@ -6566,8 +6923,9 @@ def self.build_routine_entry_row(entry, idx, main_rows, creature_type = :living)
 	vbox.set_border_width(4)
 	frame.add(vbox)
 
-	kind_label = entry['kind'] == 'attack' ? "Attack" : "Spell"
-	type_label = entry['type'].to_s.empty? ? "(none)" : entry['type']
+	kind_label = { 'attack' => "Attack", 'custom' => "Custom" }[entry['kind']] || "Spell"
+	type_label = entry['kind'] == 'custom' ? entry['custom_name'].to_s : entry['type'].to_s
+	type_label = "(none)" if type_label.empty?
 	l1 = Gtk::Label.new("#{kind_label}: #{type_label}")
 	l1.xalign = 0.0
 	vbox.pack_start(l1, expand: false, fill: false, padding: 0)
@@ -6576,6 +6934,7 @@ def self.build_routine_entry_row(entry, idx, main_rows, creature_type = :living)
 	l2 = Gtk::Label.new("Stance: #{stance}")
 	l2.xalign = 0.0
 	vbox.pack_start(l2, expand: false, fill: false, padding: 0)
+	custom_entry_info_labels(vbox, entry) if entry['kind'] == 'custom'
 
 	char_parts = []
 	char_parts << "Min Mana: #{entry['min_mana']}"    if entry['min_mana'].to_i > 0
@@ -6601,7 +6960,7 @@ def self.build_routine_entry_row(entry, idx, main_rows, creature_type = :living)
 		vbox.pack_start(l4, expand: false, fill: false, padding: 0)
 	end
 
-	if entry['kind'] == 'attack'
+	if entry['kind'] == 'attack' || entry['kind'] == 'custom'
 		opt_parts = []
 		opt_parts << "Opener"             if entry['opener']
 		opt_parts << "Once Per Target"    if entry['once_per_target']
@@ -6723,6 +7082,201 @@ def self.build_routine_entry_row(entry, idx, main_rows, creature_type = :living)
 	frame
 end
 
+# Lines under a custom entry in a routine list: its command, Don't Repeat For time and gates
+def self.custom_entry_info_labels(vbox, entry)
+	parts = ["Command: #{entry['custom_command']}"]
+	parts << "Don't Repeat For: #{entry['custom_delay'].to_i}s" if entry['custom_delay'].to_i > 0
+	l = Gtk::Label.new(parts.join(",  "))
+	l.xalign = 0.0
+	vbox.pack_start(l, expand: false, fill: false, padding: 0)
+	gates = Array(entry['gates'])
+	return if gates.empty?
+	txt = gates.map { |g| "#{g['type'].to_s.capitalize} #{g['name']} #{g['state'].to_s == 'inactive' ? 'not active' : 'active'}" }
+	l2 = Gtk::Label.new("Gates: #{txt.join(",  ")}")
+	l2.xalign = 0.0
+	vbox.pack_start(l2, expand: false, fill: false, padding: 0)
+end
+
+# The Gates section of a custom entry window. Returns a lambda giving the gates as saved:
+# [{ 'type' => spell/cooldown/buff/debuff, 'name' => ..., 'state' => active/inactive }, ...]
+def self.custom_gates_editor(vbox, gates, gc)
+	vbox.pack_start(Gtk::Separator.new(:horizontal), expand: false, fill: true, padding: 2)
+	lbl = Gtk::Label.new("Gates (every gate must pass):")
+	lbl.xalign = 0.0
+	lbl.tooltip_text = "Only send this entry while each gate is true, for example only while the buff Zealot is not active, or only while the cooldown Shadow Dance is not active. Names must match what Lich shows: use Show My Current Effects to copy them."
+	vbox.pack_start(lbl, expand: false, fill: false, padding: 0)
+	list = Gtk::Box.new(:vertical, 4)
+	vbox.pack_start(list, expand: false, fill: false, padding: 0)
+	type_labels = ["Spell", "Cooldown", "Buff", "Debuff"]
+	rows = []
+	add_row = lambda do |g|
+		r = Gtk::Box.new(:horizontal, 6)
+		type_c = Gtk::ComboBoxText.new
+		type_labels.each { |t| type_c.append_text(t) }
+		type_c.active = COMBAT_CUSTOM_GATE_TYPES.index(g['type'].to_s) || 2
+		type_c.tooltip_text = "What to check. Spell: a spell running on you (by name or number). Cooldown: an ability waiting out its cooldown. Buff: a buff on you. Debuff: a debuff on you, such as Overexerted or Silenced."
+		name_e = Gtk::Entry.new
+		name_e.text = g['name'].to_s
+		name_e.set_width_chars(26)
+		name_e.placeholder_text = "name, e.g. Incarnate Zeal"
+		name_e.tooltip_text = "The spell, cooldown, buff or debuff name as Lich shows it (any capitalization). A spell can also be its number."
+		state_c = Gtk::ComboBoxText.new
+		["While Active", "While Not Active"].each { |t| state_c.append_text(t) }
+		state_c.active = g['state'].to_s == 'inactive' ? 1 : 0
+		state_c.tooltip_text = "While Active: only send while it is on you. While Not Active: only send while it is not, for example a buff that has worn off or a cooldown that has ended."
+		rm_b = Gtk::Button.new(label: "Remove")
+		rm_b.tooltip_text = "Remove this gate."
+		rec = { type: type_c, name: name_e, state: state_c, removed: false }
+		h_rm = proc { rec[:removed] = true; r.destroy; false }
+		gc << h_rm
+		rm_b.signal_connect("clicked", &h_rm)
+		[type_c, name_e, state_c, rm_b].each { |w| r.pack_start(w, expand: false, fill: false, padding: 0) }
+		list.pack_start(r, expand: false, fill: false, padding: 0)
+		r.show_all
+		rows << rec
+	end
+	Array(gates).each { |g| add_row.call(g) }
+	btns = Gtk::Box.new(:horizontal, 8)
+	add_b = Gtk::Button.new(label: "+ Add Gate")
+	add_b.tooltip_text = "Add another condition. The entry only goes out when every gate passes. With no gates it goes out whenever the rest of its settings allow."
+	show_b = Gtk::Button.new(label: "Show My Current Effects")
+	show_b.tooltip_text = "Lists the exact names of the spells, cooldowns, buffs and debuffs on you right now, so you can copy them into a gate."
+	h_add = proc { add_row.call({ 'type' => 'buff', 'name' => '', 'state' => 'active' }); false }
+	h_show = proc { show_current_effects_window; false }
+	gc << h_add << h_show << add_row
+	add_b.signal_connect("clicked", &h_add)
+	show_b.signal_connect("clicked", &h_show)
+	btns.pack_start(add_b, expand: false, fill: false, padding: 0)
+	btns.pack_start(show_b, expand: false, fill: false, padding: 0)
+	vbox.pack_start(btns, expand: false, fill: false, padding: 0)
+	lambda do
+		rows.reject { |x| x[:removed] }.map do |x|
+			n = x[:name].text.to_s.strip
+			next nil if n.empty?
+			{ 'type' => COMBAT_CUSTOM_GATE_TYPES[x[:type].active] || 'buff', 'name' => n,
+			  'state' => x[:state].active == 1 ? 'inactive' : 'active' }
+		end.compact
+	end
+end
+
+# The names Lich shows for everything on you right now, to copy into a gate
+def self.show_current_effects_window
+	now = Time.now.to_f
+	text = [["Spells", Effects::Spells], ["Cooldowns", Effects::Cooldowns], ["Buffs", Effects::Buffs], ["Debuffs", Effects::Debuffs]].map do |title, reg|
+		names = begin
+			reg.to_h.select { |k, v| k.to_s !~ /\A\d+\z/ && (!v.respond_to?(:to_f) || v.to_f > now) }.keys.map(&:to_s).uniq.sort
+		rescue StandardError
+			[]
+		end
+		"#{title}:\n" + (names.empty? ? "  (none)\n" : names.map { |n| "  #{n}\n" }.join)
+	end.join("\n")
+	win = Gtk::Window.new(:toplevel)
+	win.set_title("Your Current Effects")
+	win.set_default_size(380, 480)
+	win.set_window_position(:center)
+	tv = Gtk::TextView.new
+	tv.editable = false
+	tv.buffer.text = text
+	sc = Gtk::ScrolledWindow.new
+	sc.set_policy(:automatic, :automatic)
+	sc.add(tv)
+	win.add(sc)
+	win.set_keep_above(true)
+	win.show_all
+	win.present
+end
+
+# Add / Edit window for a custom Buff routine entry (edit_idx nil = new). The enemy settings stay on
+# the entry's row in the Buff routine list.
+def self.open_custom_buff_dialog(edit_idx)
+	routine, _, _ = support_routine_accessors(:buff)
+	entry = edit_idx.nil? ? { 'custom_name' => '', 'custom_command' => '', 'custom_delay' => 30, 'gates' => [] } : routine[edit_idx].dup
+	$_osa_custom_dialog_gc = []
+	gc = $_osa_custom_dialog_gc
+	win = Gtk::Window.new(:toplevel)
+	win.set_title(edit_idx.nil? ? "Add Custom Buff" : "Edit Custom Buff")
+	win.set_resizable(true)
+	win.set_window_position(:center)
+	outer = Gtk::Box.new(:vertical, 0)
+	win.add(outer)
+	vbox = Gtk::Box.new(:vertical, 8)
+	vbox.set_border_width(12)
+	outer.pack_start(vbox, expand: true, fill: true, padding: 0)
+	name_row = Gtk::Box.new(:horizontal, 8)
+	vbox.pack_start(name_row, expand: false, fill: false, padding: 0)
+	nl = Gtk::Label.new("Name:")
+	nl.xalign = 0.0
+	nl.set_size_request(120, -1)
+	name_row.pack_start(nl, expand: false, fill: false, padding: 0)
+	name_ent = Gtk::Entry.new
+	name_ent.text = entry['custom_name'].to_s
+	name_ent.set_width_chars(30)
+	name_ent.placeholder_text = "e.g. Rub Lucky Charm"
+	name_ent.tooltip_text = "What this entry is called in your Buff routine and in osacombat's messages."
+	name_row.pack_start(name_ent, expand: true, fill: true, padding: 0)
+	cmd_row = Gtk::Box.new(:horizontal, 8)
+	vbox.pack_start(cmd_row, expand: false, fill: false, padding: 0)
+	cl = Gtk::Label.new("Command:")
+	cl.xalign = 0.0
+	cl.set_size_request(120, -1)
+	cmd_row.pack_start(cl, expand: false, fill: false, padding: 0)
+	cmd_ent = Gtk::Entry.new
+	cmd_ent.text = entry['custom_command'].to_s
+	cmd_ent.set_width_chars(40)
+	cmd_ent.placeholder_text = "e.g. rub my charm"
+	cmd_ent.tooltip_text = "Sent once, after roundtime. {target} = your current target, {self} = your name. Start it with ; to run a script instead."
+	cmd_row.pack_start(cmd_ent, expand: true, fill: true, padding: 0)
+	hint = Gtk::Label.new("{target} = your current target, {self} = your name. Start with ; to run a script instead.")
+	hint.xalign = 0.0
+	hint.tooltip_text = "Examples: \"rub my charm\", \"incant 1030 {self}\", \";myscript\". Whether it waits for an enemy is set by the checkboxes on its row in the Buff routine list."
+	vbox.pack_start(hint, expand: false, fill: false, padding: 0)
+	delay_row = Gtk::Box.new(:horizontal, 8)
+	vbox.pack_start(delay_row, expand: false, fill: false, padding: 0)
+	delay_ent = make_int_entry(delay_row, "Don't Repeat For (seconds):", entry['custom_delay'].to_i, tip: "After it goes out, skip this entry for this many seconds, so it isn't sent on every pass of the buff routine. Use it for anything with a cooldown Lich can't see.")
+	gates_get = custom_gates_editor(vbox, entry['gates'], gc)
+	outer.pack_start(Gtk::Separator.new(:horizontal), expand: false, fill: true, padding: 2)
+	act_row = Gtk::Box.new(:horizontal, 8)
+	act_row.set_border_width(8)
+	outer.pack_start(act_row, expand: false, fill: false, padding: 0)
+	save_btn = Gtk::Button.new(label: edit_idx.nil? ? "Add To Routine" : "Save Changes")
+	cancel_btn = Gtk::Button.new(label: "Cancel")
+	h_save = proc do
+		cname = name_ent.text.to_s.strip
+		ccmd = cmd_ent.text.to_s.strip
+		if cname.empty? || ccmd.empty?
+			hint.text = "A custom entry needs both a name and a command."
+			next
+		end
+		routine, save_fn, refresh_fn = support_routine_accessors(:buff)
+		new_entry = {
+			'kind' => 'custom', 'type' => "Custom: #{cname}", 'custom_name' => cname, 'custom_command' => ccmd,
+			'custom_delay' => delay_ent.text.to_i.clamp(0, 86400), 'gates' => gates_get.call,
+			'no_wait_for_mob' => entry['no_wait_for_mob'] ? true : false,
+			'only_no_enemies' => entry['only_no_enemies'] ? true : false
+		}
+		if edit_idx.nil?
+			routine << new_entry
+		else
+			routine[edit_idx] = new_entry
+		end
+		save_fn.call(routine)
+		win.destroy
+		GLib::Idle.add { refresh_fn.call; false }
+	end
+	h_cancel = proc { win.destroy }
+	h_destroy = proc { gc.clear }
+	gc << h_save << h_cancel << h_destroy
+	save_btn.signal_connect("clicked", &h_save)
+	cancel_btn.signal_connect("clicked", &h_cancel)
+	win.signal_connect("destroy", &h_destroy)
+	act_row.pack_start(save_btn, expand: false, fill: false, padding: 0)
+	act_row.pack_start(cancel_btn, expand: false, fill: false, padding: 0)
+	win.set_transient_for(@OSA_COM_WINDOW) if @OSA_COM_WINDOW
+	win.set_keep_above(true)
+	win.show_all
+	win.present
+end
+
 def self.open_living_entry_dialog(main_rows, edit_idx, kind, creature_type = :living)
 	routine = creature_type == :undead ? undead_routine_load : living_routine_load
 	entry = edit_idx.nil? ? living_routine_default_entry(kind) : routine[edit_idx].dup
@@ -6768,7 +7322,34 @@ def self.open_living_entry_dialog(main_rows, edit_idx, kind, creature_type = :li
 	type_row = Gtk::Box.new(:horizontal, 8)
 	vbox.pack_start(type_row, expand: false, fill: false, padding: 0)
 
-	if kind == 'attack'
+	if kind == 'custom'
+		cname_lbl = Gtk::Label.new("Name:")
+		cname_lbl.xalign = 0.0
+		cname_lbl.set_size_request(120, -1)
+		type_row.pack_start(cname_lbl, expand: false, fill: false, padding: 0)
+		cname_ent = Gtk::Entry.new
+		cname_ent.text = entry['custom_name'].to_s
+		cname_ent.set_width_chars(30)
+		cname_ent.placeholder_text = "e.g. Wand of Fire"
+		cname_ent.tooltip_text = "What this entry is called in your routine and in osacombat's messages."
+		type_row.pack_start(cname_ent, expand: true, fill: true, padding: 0)
+		ccmd_row = Gtk::Box.new(:horizontal, 8)
+		vbox.pack_start(ccmd_row, expand: false, fill: false, padding: 0)
+		ccmd_lbl = Gtk::Label.new("Command:")
+		ccmd_lbl.xalign = 0.0
+		ccmd_lbl.set_size_request(120, -1)
+		ccmd_row.pack_start(ccmd_lbl, expand: false, fill: false, padding: 0)
+		ccmd_ent = Gtk::Entry.new
+		ccmd_ent.text = entry['custom_command'].to_s
+		ccmd_ent.set_width_chars(40)
+		ccmd_ent.placeholder_text = "e.g. wave my wand at {target}"
+		ccmd_ent.tooltip_text = "Sent once, after roundtime. {target} = your current target, {self} = your name. Start it with ; to run a script instead (;myscript)."
+		ccmd_row.pack_start(ccmd_ent, expand: true, fill: true, padding: 0)
+		chint = Gtk::Label.new("{target} = your current target, {self} = your name. Start with ; to run a script instead.")
+		chint.xalign = 0.0
+		chint.tooltip_text = "Examples: \"wave my wand at {target}\", \"rub my charm\", \"incant 1030 {target}\", \";myscript\". Custom attacks switch to your attacking stance first and back to defending after."
+		vbox.pack_start(chint, expand: false, fill: false, padding: 0)
+	elsif kind == 'attack'
 		type_label_w = Gtk::Label.new("Attack:")
 		type_label_w.xalign = 0.0
 		type_label_w.set_size_request(120, -1)
@@ -6883,14 +7464,29 @@ def self.open_living_entry_dialog(main_rows, edit_idx, kind, creature_type = :li
 	sep3 = Gtk::Separator.new(:horizontal)
 	vbox.pack_start(sep3, expand: false, fill: true, padding: 2)
 
-	if kind == 'attack'
+	if kind == 'custom'
+		other_lbl = Gtk::Label.new("Other Options:")
+		other_lbl.xalign = 0.0
+		other_lbl.tooltip_text = "Extra steps around the command. The stance, character and target conditions above work the same as for any attack."
+		vbox.pack_start(other_lbl, expand: false, fill: false, padding: 0)
+		other_row = Gtk::Box.new(:horizontal, 12)
+		vbox.pack_start(other_row, expand: false, fill: false, padding: 0)
+		kneel_cb   = make_check(other_row, "Use Kneel",   entry['use_kneel'],   tip: "Kneel before sending the command. If kneeling doesn't take after 3 tries the entry is skipped.")
+		stealth_cb = make_check(other_row, "Use Stealth", entry['use_stealth'], tip: "Hide before sending the command. If you can't get hidden the entry is skipped rather than sent in the open.")
+		opener_cb  = make_check(other_row, "Opener",      entry['opener'],      tip: OPENER_TIP)
+		once_cb    = make_check(other_row, "Once Per Target", entry['once_per_target'], tip: ONCE_PER_TARGET_TIP)
+		delay_row = Gtk::Box.new(:horizontal, 8)
+		vbox.pack_start(delay_row, expand: false, fill: false, padding: 0)
+		delay_ent = make_int_entry(delay_row, "Don't Repeat For (seconds):", entry['custom_delay'].to_i, tip: "After it goes out, skip this entry for this many seconds. Use it for anything with a cooldown Lich can't see. 0 = no wait.")
+		custom_gates_get = custom_gates_editor(vbox, entry['gates'], $_osa_entry_dialog_gc)
+	elsif kind == 'attack'
 		other_lbl = Gtk::Label.new("Other Options:")
 		other_lbl.xalign = 0.0
 		vbox.pack_start(other_lbl, expand: false, fill: false, padding: 0)
 		other_row = Gtk::Box.new(:horizontal, 12)
 		vbox.pack_start(other_row, expand: false, fill: false, padding: 0)
-		kneel_cb       = make_check(other_row, "Use Kneel",    entry['use_kneel'],   tip: "Kneel before executing this attack. Required for some archery attacks.")
-		stealth_cb     = make_check(other_row, "Use Stealth",  entry['use_stealth'], tip: "Hide before executing this attack. Required for Waylay. Only fires if not already hidden.")
+		kneel_cb       = make_check(other_row, "Use Kneel",    entry['use_kneel'],   tip: "Kneel before executing this attack. Required for some archery attacks. If kneeling doesn't take after 3 tries the attack is skipped.")
+		stealth_cb     = make_check(other_row, "Use Stealth",  entry['use_stealth'], tip: "Hide before executing this attack. Required for Waylay. If you can't get hidden (or are spotted kneeling) the attack is skipped rather than fired in the open.")
 		until_dead_cb  = make_check(other_row, "Until Dead",   entry['until_dead'],  tip: "Keep repeating until target is dead or leaves. For UAC attacks (Jab/Punch/Kick/Grapple), the chain automatically tiers up through the sequence based on game feedback -- you do not need to add separate entries for each UAC move. Greyed out when Until Prone or Repeat Count > 1.")
 		until_prone_cb = make_check(other_row, "Until Prone",  entry['until_prone'], tip: "Keep repeating until target enters a prone state (stunned, knocked down, webbed, frozen, etc.). For UAC attacks (Jab/Punch/Kick/Grapple), the chain automatically tiers up through the sequence based on game feedback -- you do not need to add separate entries for each UAC move. Greyed out when Until Dead or Repeat Count > 1.")
 		forcert_cb     = make_check(other_row, "Use ForceRT",  entry['use_forcert'], tip: "Execute this attack during combat roundtime using ForceRT. Requires 10+ MOC ranks.")
@@ -7240,7 +7836,23 @@ def self.open_living_entry_dialog(main_rows, edit_idx, kind, creature_type = :li
 		new_entry = living_routine_default_entry(kind)
 		new_entry['kind'] = kind
 
-		if kind == 'attack'
+		if kind == 'custom'
+			cname = cname_ent.text.to_s.strip
+			ccmd = ccmd_ent.text.to_s.strip
+			if cname.empty? || ccmd.empty?
+				chint.text = "A custom entry needs both a name and a command."
+				next
+			end
+			new_entry['custom_name']     = cname
+			new_entry['custom_command']  = ccmd
+			new_entry['type']            = "Custom: #{cname}"
+			new_entry['custom_delay']    = delay_ent.text.to_i.clamp(0, 86400)
+			new_entry['gates']           = custom_gates_get.call
+			new_entry['use_kneel']       = kneel_cb.active?
+			new_entry['use_stealth']     = stealth_cb.active?
+			new_entry['opener']          = opener_cb.active?
+			new_entry['once_per_target'] = once_cb.active?
+		elsif kind == 'attack'
 			new_entry['type']                  = LIVING_ATTACK_OPTIONS[type_combo.active] || ''
 			new_entry['use_kneel']             = kneel_cb.active?
 			new_entry['use_stealth']           = stealth_cb.active?
@@ -7370,6 +7982,13 @@ def self.populate_living(rows)
 	$_osa_gc << h_add_spl
 	add_spl_btn.signal_connect("clicked", &h_add_spl)
 	btn_row.pack_start(add_spl_btn, expand: false, fill: false, padding: 0)
+
+	add_cus_btn = Gtk::Button.new(label: "  + Add Custom  ")
+	add_cus_btn.tooltip_text = "Add your own command to the routine, with gates on spells, cooldowns, buffs and debuffs."
+	h_add_cus = proc { open_living_entry_dialog(rows, nil, 'custom') }
+	$_osa_gc << h_add_cus
+	add_cus_btn.signal_connect("clicked", &h_add_cus)
+	btn_row.pack_start(add_cus_btn, expand: false, fill: false, padding: 0)
 
 	rows.pack_start(btn_row, expand: false, fill: false, padding: 0)
 end
@@ -7903,7 +8522,7 @@ rescue StandardError
 	{}
 end
 
-self.save_script_data("version", "4.3.28 (December 19, 2026)", push: false)
+self.save_script_data("version", "4.3.29 (December 24, 2026)", push: false)
 #toggle_upstream if !upstream_is_enabled?
 require "yaml"
 require "gtk3"
@@ -8142,6 +8761,9 @@ if @combat_data["use_gird_and_store"]
 		combat_wait_full_rt
 	end
 end
+# Rogues: check Rogue Gambits ranks (skipped once 55+ is saved)
+combat_gambits_refresh
+
 # Sanctify (330): chosen in the Buff routine, done once here after gird. A quiet LOOK first
 # skips the cast when the item already shows the holy aura, to save mana.
 if Spell[330].known?
@@ -8182,6 +8804,7 @@ end
 
 before_dying {
 	begin
+		combat_pvp_clear_target
 		combat_stop_absorb_watch
 		UpstreamHook.remove($osa_hook_name)
 		# The downstream monitor stays up until the exit routine is done: the roundtime waits below use it.
@@ -8340,7 +8963,12 @@ loop {
 	combat_midfight_reinfuse if $osa_weapon_infusion_out
 	check_dead
 	check_for_poaching if @combat_data["check_for_group"]
-	if GameObj.targets.any? { |t| t.status.to_s !~ /dead|gone/ } && !checkdead
+	pvp_here = combat_pvp_target
+	combat_pvp_clear_target if pvp_here.nil? && $osa_pvp_engaged
+	if pvp_here && !checkdead
+		# PvP: a listed player is here, creatures are ignored until they're gone
+		combat_pvp_round
+	elsif GameObj.targets.any? { |t| t.status.to_s !~ /dead|gone/ } && !checkdead
 		get_target
 		load_attack_vars
 		do_sacrifice
